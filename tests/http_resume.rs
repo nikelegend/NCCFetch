@@ -1,5 +1,5 @@
 //! Deterministic local HTTP fixture: no external files or services.
-use nccfetch::engine::{DownloadManager, Status};
+use nccfetch::engine::{DownloadManager, Priority, Status};
 use sha2::{Digest, Sha256};
 use std::{fs, io::{Read, Write}, net::{Shutdown, TcpListener, TcpStream}, path::Path, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, thread, time::{Duration, Instant}};
 
@@ -225,5 +225,72 @@ fn legacy_fixed_ranges_resume_without_reinterpreting_partial_files() {
     assert_eq!(checksum(&done.destination),Sha256::digest(server.payload.as_slice()).to_vec());
     let starts=server.starts.lock().unwrap();
     assert_eq!(starts.as_slice(),&[(0,0),(prefix as u64,(half-1) as u64)],"old chunk geometry must be preserved; completed second range must not be re-requested");
+    manager.shutdown();
+}
+
+#[test]
+fn concurrent_file_slots_and_pending_queue_are_bounded() {
+    let server=Server::new(4*1024*1024,Behavior::Ranges,true);
+    let tmp=tempfile::tempdir().unwrap();let folder=tmp.path().join("files");
+    let manager=DownloadManager::new(tmp.path().join("state")).unwrap();
+    manager.set_max_concurrent(2);
+    let a=manager.add(server.url.clone(),folder.clone(),2).unwrap();
+    let b=manager.add(server.url.clone(),folder.clone(),2).unwrap();
+    let c=manager.add(server.url.clone(),folder,2).unwrap();
+    let began=Instant::now();
+    loop{
+        let items=manager.items();
+        let state=|id:&str|items.iter().find(|d|d.id==id).unwrap().status;
+        if matches!(state(&a),Status::Downloading)&&matches!(state(&b),Status::Downloading){
+            assert_eq!(state(&c),Status::Queued);break;
+        }
+        assert!(began.elapsed()<Duration::from_secs(10),"expected two active file transfers");
+        thread::sleep(Duration::from_millis(20));
+    }
+    manager.set_max_concurrent(1); // no interruption of active files
+    for id in [&a,&b,&c]{
+        let done=finished(&manager,id);
+        assert_eq!(done.status,Status::Completed,"{:?}",done.error);
+        assert_eq!(checksum(&done.destination),Sha256::digest(server.payload.as_slice()).to_vec());
+    }
+    let items=manager.items();
+    assert_ne!(items[0].destination,items[1].destination);
+    assert_ne!(items[1].destination,items[2].destination);
+    manager.shutdown();
+}
+
+#[test]
+fn future_schedule_survives_reopen_and_priority_selects_next_job() {
+    let server=Server::new(2*1024*1024,Behavior::Ranges,true);
+    let tmp=tempfile::tempdir().unwrap();let state=tmp.path().join("state");let folder=tmp.path().join("files");
+    let manager=DownloadManager::new(state.clone()).unwrap();
+    let later=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()+60;
+    let low=manager.add_with_options(server.url.clone(),folder.clone(),1,Priority::Low,Some(later)).unwrap();
+    let high=manager.add_with_options(server.url.clone(),folder,1,Priority::High,Some(later)).unwrap();
+    thread::sleep(Duration::from_millis(150));
+    assert!(server.starts.lock().unwrap().is_empty(),"future start triggered early");
+    manager.shutdown();drop(manager);
+    let manager=DownloadManager::new(state).unwrap();
+    let low_item=manager.items().into_iter().find(|d|d.id==low).unwrap();
+    assert_eq!((low_item.status,low_item.priority,low_item.start_at_unix),(Status::Queued,Priority::Low,Some(later)));
+    let soon=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()+3;
+    manager.set_start_at(&low,Some(soon)).unwrap();manager.set_start_at(&high,Some(soon)).unwrap();
+    wait_until(&manager,&high,Duration::from_secs(12),|d|d.status==Status::Downloading);
+    assert_eq!(manager.items().into_iter().find(|d|d.id==low).unwrap().status,Status::Queued);
+    for id in [&high,&low]{let done=finished(&manager,id);assert_eq!(done.status,Status::Completed,"{:?}",done.error);}
+    manager.shutdown();
+}
+
+#[test]
+fn aggregate_bandwidth_cap_is_shared_across_files() {
+    let server=Server::new(128*1024,Behavior::Ranges,false);
+    let tmp=tempfile::tempdir().unwrap();let folder=tmp.path().join("files");
+    let manager=DownloadManager::new(tmp.path().join("state")).unwrap();
+    manager.set_max_concurrent(2);manager.set_speed_limit(Some(128));
+    let began=Instant::now();
+    let a=manager.add(server.url.clone(),folder.clone(),1).unwrap();
+    let b=manager.add(server.url.clone(),folder,1).unwrap();
+    for id in [&a,&b]{let done=finished(&manager,id);assert_eq!(done.status,Status::Completed,"{:?}",done.error);}
+    assert!(began.elapsed()>=Duration::from_millis(1800),"aggregate cap was bypassed: {:?}",began.elapsed());
     manager.shutdown();
 }

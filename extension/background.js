@@ -70,7 +70,9 @@ chrome.downloads.onCreated.addListener(async item => {
     accepted = await send(item.url);
     if (accepted) {
       await api(chrome.downloads.cancel.bind(chrome.downloads), item.id);
-      await status("accepted");
+      const [after] = await api(chrome.downloads.search.bind(chrome.downloads), { id: item.id });
+      // A tiny original may complete during the handoff. Never delete it.
+      await status(!after || after.state === "interrupted" ? "accepted" : "cancelFailed");
     } else {
       await status("rejected");
     }

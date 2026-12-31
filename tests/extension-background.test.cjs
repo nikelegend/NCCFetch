@@ -5,8 +5,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const source = fs.readFileSync(path.join(__dirname,'..','extension','background.js'),'utf8');
 
-function sandbox({accepted=true,autoCapture=true,search={state:'in_progress',paused:true,danger:'safe'},cancelError=false}={}){
-  const calls=[], events={}, storage={language:'en',autoCapture}, native=[];
+function sandbox({accepted=true,autoCapture=true,search={state:'in_progress',paused:true,danger:'safe'},cancelError=false,afterCancel={state:'interrupted',danger:'safe'}}={}){
+  const calls=[], events={}, storage={language:'en',autoCapture}, native=[]; let cancelled=false;
   const event=name=>({addListener:fn=>{events[name]=fn;}});
   const chrome={
     runtime:{id:'test-extension',lastError:undefined,
@@ -18,8 +18,8 @@ function sandbox({accepted=true,autoCapture=true,search={state:'in_progress',pau
     action:{setBadgeText:()=>{},setBadgeBackgroundColor:()=>{}},
     downloads:{onCreated:event('created'),
       pause:(id,cb)=>{calls.push('pause');cb();},
-      search:(query,cb)=>{calls.push('search');cb([search]);},
-      cancel:(id,cb)=>{calls.push('cancel');if(cancelError)chrome.runtime.lastError={message:'cannot cancel'};cb();chrome.runtime.lastError=undefined;},
+      search:(query,cb)=>{calls.push('search');cb([cancelled?afterCancel:search]);},
+      cancel:(id,cb)=>{calls.push('cancel');cancelled=true;if(cancelError)chrome.runtime.lastError={message:'cannot cancel'};cb();chrome.runtime.lastError=undefined;},
       resume:(id,cb)=>{calls.push('resume');cb();}}
   };
   vm.runInNewContext(source,{chrome,URL,Set,Promise});
@@ -29,7 +29,7 @@ const safe={id:7,incognito:false,danger:'safe',state:'in_progress',paused:false,
 test('cancel only after native GUI receipt',async()=>{
   const h=sandbox();
   await h.events.created(safe);
-  assert.deepEqual(h.calls,['pause','search','send','cancel']);
+  assert.deepEqual(h.calls,['pause','search','send','cancel','search']);
   assert.equal(h.native[0].host,'com.ncclabs.nccfetch');
   assert.deepEqual(Object.keys(h.native[0].arg).sort(),['type','url']);
   assert.equal(h.storage.lastStatus,'accepted');
@@ -54,5 +54,11 @@ test('failed browser cancellation warns without automatically creating a second 
   const h=sandbox({cancelError:true});
   await h.events.created(safe);
   assert.deepEqual(h.calls,['pause','search','send','cancel']);
+  assert.equal(h.storage.lastStatus,'cancelFailed');
+});
+test('tiny download completed during cancellation is flagged without deletion',async()=>{
+  const h=sandbox({afterCancel:{state:'complete',danger:'safe'}});
+  await h.events.created(safe);
+  assert.deepEqual(h.calls,['pause','search','send','cancel','search']);
   assert.equal(h.storage.lastStatus,'cancelFailed');
 });

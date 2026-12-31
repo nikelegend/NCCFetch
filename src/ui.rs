@@ -1,4 +1,7 @@
-use crate::engine::{DownloadManager, DownloadSnapshot, Status};
+use crate::engine::{DownloadManager, DownloadSnapshot, Status, Priority};
+use crate::updater::{self,Release};
+use std::sync::mpsc::{self,Receiver};
+use std::time::{SystemTime,UNIX_EPOCH};
 use eframe::egui::{self, Color32, RichText, Stroke};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::{Path, PathBuf}, process::Command, time::{Duration, Instant}};
@@ -13,6 +16,10 @@ struct Preferences {
     connections: usize,
     #[serde(default)]
     speed_limit_kib: u64,
+    #[serde(default = "default_concurrent")]
+    concurrent_files: usize,
+    #[serde(default = "motion_default")]
+    auto_update: bool,
     #[serde(default = "motion_default")]
     motion: bool,
 }
@@ -40,21 +47,63 @@ pub struct App {
     selected_job: Option<String>,
     details_job: Option<String>,
     first_frame: bool,
+    new_priority: Priority,
+    delay_minutes: u64,
+    update_check: Option<Receiver<Result<Option<Release>,String>>>,
+    update_download: Option<Receiver<Result<PathBuf,String>>>,
+    release: Option<Release>,
+    last_update_check: Option<Instant>,
+    update_status: String,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, manager: DownloadManager, default_download_dir: PathBuf, settings_dir: PathBuf) -> Self {
-        let defaults = Preferences { locale: Locale::Vi, dark: false, folder: default_download_dir, connections: 8, speed_limit_kib: 0, motion: true };
+        let defaults = Preferences { locale: Locale::Vi, dark: false, folder: default_download_dir, connections: 8, speed_limit_kib: 0, motion: true, concurrent_files: 2, auto_update: true };
         let mut preferences = fs::read(settings_dir.join("settings.json")).ok()
             .and_then(|bytes| serde_json::from_slice::<Preferences>(&bytes).ok()).unwrap_or(defaults);
         preferences.connections = preferences.connections.clamp(1, 16);
         install_fonts(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx, preferences.dark, preferences.motion);
+        manager.set_max_concurrent(preferences.concurrent_files.clamp(1,4));
         manager.set_speed_limit((preferences.speed_limit_kib > 0).then_some(preferences.speed_limit_kib));
         Self { manager, preferences, settings_dir, filter: Filter::All, category: Category::All, url: String::new(), search: String::new(), message: None,
-            remove_confirmation: None, update_url_dialog: None, show_add: false, show_settings: false, selected_job: None, details_job: None, first_frame: true, last_bridge_check: Instant::now() - Duration::from_millis(500) }
+            remove_confirmation: None, update_url_dialog: None, show_add: false, show_settings: false, selected_job: None, details_job: None, first_frame: true, new_priority: Priority::Normal, delay_minutes: 0, update_check: None, update_download: None, release: None, last_update_check: None, update_status: String::new(), last_bridge_check: Instant::now() - Duration::from_millis(500) }
     }
 
+    fn check_updates(&mut self) {
+        if self.update_check.is_some() || self.update_download.is_some() {return;}
+        let (tx,rx)=mpsc::channel();
+        self.update_check=Some(rx); self.last_update_check=Some(Instant::now()); self.update_status=tr(self.preferences.locale,"Đang kiểm tra…","Checking…").into();
+        std::thread::spawn(move || {let _=tx.send(updater::check().map_err(|e|e.to_string()));});
+    }
+    fn poll_updates(&mut self) {
+        let locale=self.preferences.locale;
+        if self.preferences.auto_update && self.last_update_check.map_or(true, |i| i.elapsed()>=Duration::from_secs(86400)) { self.check_updates(); }
+        if let Some(result)=self.update_check.as_ref().and_then(|rx|rx.try_recv().ok()) {
+            self.update_check=None;
+            match result {
+                Ok(Some(release)) => {self.update_status=format!("{} {}",tr(locale,"Có bản mới","New version"),release.tag);self.message=Some((self.update_status.clone(),false));self.release=Some(release);}
+                Ok(None) => {self.release=None;self.update_status=tr(locale,"Không có bản mới","No new release").into();}
+                Err(e) => self.update_status=format!("{}: {e}",tr(locale,"Kiểm tra thất bại","Check failed")),
+            }
+        }
+        if let Some(result)=self.update_download.as_ref().and_then(|rx|rx.try_recv().ok()) {
+            self.update_download=None;
+            match result {
+                Ok(path)=>{self.update_status=tr(locale,"Đã xác minh SHA-256. Giải nén thủ công, không tự chạy.","SHA-256 verified. Extract manually; nothing was executed.").into();self.message=Some((format!("{}: {}",self.update_status,path.display()),false));}
+                Err(e)=>{self.update_status=format!("{}: {e}",tr(locale,"Tải cập nhật thất bại","Update download failed"));}
+            }
+        }
+    }
+    fn start_update_download(&mut self) {
+        if self.update_download.is_some() {return;}
+        if let Some(release)=self.release.clone(){
+            let dir=self.preferences.folder.clone();
+            let (tx,rx)=mpsc::channel();self.update_download=Some(rx);
+            self.update_status=tr(self.preferences.locale,"Đang tải và kiểm tra…","Downloading and verifying…").into();
+            std::thread::spawn(move ||{let _=tx.send(updater::download(&release,&dir).map_err(|e|e.to_string()));});
+        }
+    }
     fn save_preferences(&mut self) {
         let result = (|| -> Result<(), Box<dyn std::error::Error>> {
             fs::create_dir_all(&self.settings_dir)?;
@@ -77,7 +126,7 @@ impl App {
         let mut failures = Vec::new();
         let mut errors = Vec::new();
         for (index, url) in urls.into_iter().enumerate() {
-            match self.manager.add(url.clone(), self.preferences.folder.clone(), self.preferences.connections) {
+            match self.manager.add_with_options(url.clone(), self.preferences.folder.clone(), self.preferences.connections, self.new_priority, delay_time(self.delay_minutes)) {
                 Ok(_) => accepted += 1,
                 Err(e) => {
                     failures.push(url);
@@ -146,6 +195,7 @@ impl App {
         let locale = self.preferences.locale;
         let dark = self.preferences.dark;
         let colors = Palette::new(dark);
+        self.poll_updates();
         if self.last_bridge_check.elapsed() >= Duration::from_millis(500) {
             self.last_bridge_check = Instant::now();
             let errors = crate::bridge::drain_inbox(&self.settings_dir, &self.manager, &self.preferences.folder, self.preferences.connections);
@@ -301,6 +351,23 @@ impl App {
                                         if ui.button(tr(locale,"Tiếp tục","Resume")).clicked(){self.handle_action(ctx,Action::Resume,job);ui.close_menu();}
                                         if ui.button(tr(locale,"Đổi liên kết","Update link")).clicked(){self.handle_action(ctx,Action::UpdateUrl,job);ui.close_menu();}
                                     }
+                                    if matches!(job.status,Status::Queued|Status::Paused|Status::Failed) {
+                                        ui.menu_button(tr(locale,"Độ ưu tiên","Priority"),|ui|{
+                                            for p in [Priority::High,Priority::Normal,Priority::Low] {
+                                                if ui.selectable_label(job.priority==p,priority_name(locale,p)).clicked() {
+                                                    if let Err(e)=self.manager.set_priority(&job.id,p){self.message=Some((e.to_string(),true));}ui.close_menu();
+                                                }
+                                            }
+                                        });
+                                        ui.menu_button(tr(locale,"Lịch tải","Schedule"),|ui|{
+                                            for minutes in [15,30,60,120,360,720] {
+                                                if ui.button(format!("+{minutes} {}",tr(locale,"phút","min"))).clicked(){
+                                                    if let Err(e)=self.manager.set_start_at(&job.id,delay_time(minutes)){self.message=Some((e.to_string(),true));}ui.close_menu();
+                                                }
+                                            }
+                                            if ui.button(tr(locale,"Bỏ lịch","Clear schedule")).clicked(){if let Err(e)=self.manager.set_start_at(&job.id,None){self.message=Some((e.to_string(),true));}ui.close_menu();}
+                                        });
+                                    }
                                     if ui.button(tr(locale,"Mở thư mục","Show in folder")).clicked(){self.handle_action(ctx,Action::Reveal,job);ui.close_menu();}
                                     if ui.button(tr(locale,"Sao chép URL","Copy URL")).clicked(){self.handle_action(ctx,Action::Copy,job);ui.close_menu();}
                                     if ui.button(RichText::new(tr(locale,"Xóa tác vụ","Remove download")).color(colors.red)).clicked(){self.handle_action(ctx,Action::Remove,job);ui.close_menu();}
@@ -320,6 +387,8 @@ impl App {
                     .default_width(350.0).default_height(0.0).anchor(egui::Align2::CENTER_CENTER,[0.0,0.0]).show(ctx,|ui|{
                         ui.set_max_width(360.0);
                         if let Some(action)=job_card(ui,&colors,locale,job){self.handle_action(ctx,action,job);}
+                        ui.label(format!("{}: {}",tr(locale,"Ưu tiên","Priority"),priority_name(locale,job.priority)));
+                        if let Some(at)=job.start_at_unix {let remaining=at.saturating_sub(now_unix()); ui.label(format!("{} {} {}",tr(locale,"Bắt đầu sau","Starts in"),remaining.div_ceil(60),tr(locale,"phút","min")));}
                     });
                 if !open {self.details_job=None;}
             } else {self.details_job=None;}
@@ -344,7 +413,17 @@ impl App {
                             }
                         }
                     });
-                    ui.add_space(12.0);
+                    ui.horizontal(|ui|{
+                        ui.label(tr(locale,"Ưu tiên","Priority"));
+                        egui::ComboBox::from_id_salt("new_priority").selected_text(priority_name(locale,self.new_priority)).show_ui(ui,|ui|{
+                            for p in [Priority::High,Priority::Normal,Priority::Low] {ui.selectable_value(&mut self.new_priority,p,priority_name(locale,p));}
+                        });
+                    });
+                    ui.horizontal(|ui|{
+                        ui.label(tr(locale,"Bắt đầu sau","Start after"));
+                        ui.add(egui::DragValue::new(&mut self.delay_minutes).range(0..=10080).suffix(tr(locale," phút"," min")));
+                    });
+                    ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         ui.add_space((ui.available_width()-180.0).max(0.0));
                         if ui.button(tr(locale, "Hủy", "Cancel")).clicked() { self.show_add = false; }
@@ -359,7 +438,7 @@ impl App {
         if self.show_settings {
             let mut open = true;
             egui::Window::new(tr(locale, "Cài đặt NCCFetch", "NCCFetch settings"))
-                .open(&mut open).collapsible(false).resizable(false).default_width(410.0).default_height(0.0)
+                .open(&mut open).collapsible(false).resizable(true).default_width(410.0).max_height((ctx.screen_rect().height()-65.0).max(220.0)).vscroll(true)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
                     ui.label(RichText::new(tr(locale, "Giao diện", "Appearance")).size(16.0).strong());
                     ui.add_space(8.0);
@@ -393,6 +472,10 @@ impl App {
                         });
                         if previous != self.preferences.connections { self.save_preferences(); }
                     });
+                    ui.horizontal(|ui|{
+                        ui.label(tr(locale,"Tải đồng thời","Concurrent files"));
+                        if ui.add(egui::DragValue::new(&mut self.preferences.concurrent_files).range(1..=4)).changed(){self.manager.set_max_concurrent(self.preferences.concurrent_files);self.save_preferences();}
+                    });
                     ui.horizontal_wrapped(|ui| {
                         ui.label(tr(locale, "Giới hạn tốc độ", "Speed limit"));
                         let before = self.preferences.speed_limit_kib;
@@ -405,6 +488,16 @@ impl App {
                     ui.add_space(16.0);
                     ui.label(RichText::new("Chrome · Edge").size(14.0).strong());
                     ui.label(RichText::new(tr(locale, "Cài tiện ích đi kèm để gửi liên kết trực tiếp vào NCCFetch.", "Install the included extension to send links directly to NCCFetch.")).size(12.0).color(colors.muted));
+                    ui.separator();
+                    ui.label(RichText::new(format!("NCCFetch v{}",env!("CARGO_PKG_VERSION"))).strong());
+                    if ui.checkbox(&mut self.preferences.auto_update,tr(locale,"Tự kiểm tra bản mới","Check for updates automatically")).changed(){self.save_preferences();}
+                    if ui.add_enabled(self.update_check.is_none() && self.update_download.is_none(),egui::Button::new(tr(locale,"Kiểm tra ngay","Check now"))).clicked(){self.check_updates();}
+                    ui.label(&self.update_status);
+                    if self.release.is_some(){
+                        if ui.add_enabled(self.update_download.is_none(),egui::Button::new(tr(locale,"Tải gói cập nhật (SHA-256)","Download verified update"))).clicked(){self.start_update_download();}
+                        if let Some(r)=self.release.as_ref(){ui.hyperlink_to(tr(locale,"Trang phát hành chính thức","Official release page"),&r.page);}
+                        ui.label(tr(locale,"Không tự thay EXE hay chạy bộ cài chưa ký.","Never auto-replaces or executes unsigned software."));
+                    }
                     ui.add_space(12.0);
                     if primary(ui, &colors, tr(locale, "Xong", "Done")) { self.show_settings = false; }
                 });
@@ -469,6 +562,10 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) { self.manager.shutdown(); }
 }
 
+fn default_concurrent()->usize{2}
+fn now_unix()->u64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()}
+fn delay_time(minutes:u64)->Option<u64>{(minutes>0).then(||now_unix().saturating_add(minutes.saturating_mul(60)))}
+fn priority_name(locale:Locale,p:Priority)->&'static str {match p {Priority::High=>tr(locale,"Cao","High"),Priority::Normal=>tr(locale,"Bình thường","Normal"),Priority::Low=>tr(locale,"Thấp","Low")}}
 fn tr(locale: Locale, vi: &'static str, en: &'static str) -> &'static str {
     match locale { Locale::Vi => vi, Locale::En => en }
 }
@@ -847,7 +944,7 @@ mod ui_tests {
             egui::CentralPanel::default().show(ctx,|ui|{
                 let (r,_)=ui.allocate_exact_size(egui::vec2(500.0,28.0),egui::Sense::hover());paint_table_header(ui.painter(),r,&colors,Locale::Vi);
                 for (i,status) in [Status::Queued,Status::Downloading,Status::Paused,Status::Completed,Status::Failed].into_iter().enumerate(){
-                    let j=DownloadSnapshot{id:i.to_string(),url:"https://example.invalid/file.zip".into(),filename:"Một tệp rất dài — benchmark_example_archive.zip".into(),destination:PathBuf::from("file.zip"),status,downloaded:500_000,total:Some(1_000_000),speed_bps:32_000.0,error:None,segments:4};
+                    let j=DownloadSnapshot{id:i.to_string(),url:"https://example.invalid/file.zip".into(),filename:"Một tệp rất dài — benchmark_example_archive.zip".into(),destination:PathBuf::from("file.zip"),status,downloaded:500_000,total:Some(1_000_000),speed_bps:32_000.0,error:None,segments:4,priority:Priority::Normal,start_at_unix:None};
                     ui.push_id(i,|ui|{let (r,_)=ui.allocate_exact_size(egui::vec2(500.0,28.0),egui::Sense::hover());paint_table_row(ui,r,&colors,Locale::Vi,&j,colors.panel);});
                 }
             });
@@ -862,11 +959,11 @@ mod ui_tests {
         install_fonts(&ctx);
         let mut app = App {
             manager, preferences: Preferences {
-                locale: Locale::Vi, dark: false, folder: dir.path().to_path_buf(), connections: 8, speed_limit_kib: 0, motion: true,
+                locale: Locale::Vi, dark: false, folder: dir.path().to_path_buf(), connections: 8, speed_limit_kib: 0, motion: true, concurrent_files: 2, auto_update: false,
             },
             settings_dir: dir.path().to_path_buf(), filter: Filter::All, category: Category::All,
             url: String::new(), search: String::new(), message: None, remove_confirmation: None,
-            update_url_dialog: None, show_add: false, show_settings: false, selected_job: None, details_job: None, first_frame: false, last_bridge_check: Instant::now(),
+            update_url_dialog: None, show_add: false, show_settings: false, selected_job: None, details_job: None, first_frame: false, new_priority: Priority::Normal, delay_minutes: 0, update_check: None, update_download: None, release: None, last_update_check: None, update_status: String::new(), last_bridge_check: Instant::now(),
         };
         for (locale, dark, width, height) in [(Locale::Vi, false, 810.0, 430.0), (Locale::En, true, 700.0, 390.0)] {
             app.preferences.locale = locale; app.preferences.dark = dark; apply_theme(&ctx, dark, app.preferences.motion);

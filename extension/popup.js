@@ -5,9 +5,9 @@ const words = {
     notice:"Tắt mặc định. Chỉ dùng với tệp HTTP(S) trực tiếp. Liên kết cần đăng nhập hoặc phiên trình duyệt có thể không tải được.",
     accepted:"NCCFetch đã lưu tác vụ. Kiểm tra tiến trình trong ứng dụng.",
     rejected:"NCCFetch chưa xác nhận tác vụ. Tiếp tục tải bằng trình duyệt.",
-    cancelFailed:"NCCFetch đã nhận yêu cầu nhưng không huỷ được bản tải của trình duyệt. Kiểm tra danh sách tải để tránh trùng.",
+    cancelFailed:"NCCFetch đã nhận yêu cầu nhưng bản tải trình duyệt có thể vẫn tồn tại hoặc đã hoàn tất. Kiểm tra để tránh trùng.",
     resumeFailed:"Không giao được cho NCCFetch. Hãy tiếp tục tải thủ công trong trình duyệt.",
-    sending:"Đang gửi…"
+    scan:"Tìm tệp trên tab này", linksHelp:"Chọn liên kết trực tiếp muốn gửi (tối đa 50).", sendSelected:"Tải các mục đã chọn", noLinks:"Không tìm thấy liên kết tệp trực tiếp.", scanFailed:"Không thể đọc tab này.", sending:"Đang gửi…"
   },
   en: {
     intro:"Send direct links to your desktop download manager.",
@@ -15,9 +15,9 @@ const words = {
     notice:"Off by default. Direct HTTP(S) files only. Links requiring a sign-in or browser session may not work.",
     accepted:"Download queued. Check your progress in NCCFetch.",
     rejected:"NCCFetch did not confirm the task. Continue the browser download.",
-    cancelFailed:"NCCFetch accepted the link but the browser download could not be cancelled. Check for duplicates.",
+    cancelFailed:"NCCFetch accepted the link but the browser download may still exist or be complete. Check for duplicates.",
     resumeFailed:"Handoff failed. Resume the download in your browser.",
-    sending:"Sending…"
+    scan:"Find files on this tab", linksHelp:"Choose direct file links to send (max 50).", sendSelected:"Download selected", noLinks:"No direct file links found.", scanFailed:"Cannot read this tab.", sending:"Sending…"
   }
 };
 const $ = id => document.getElementById(id);
@@ -26,7 +26,7 @@ function render() {
   const dict = words[lang];
   document.documentElement.lang = lang;
   $("language").value = lang;
-  for (const name of ["intro","urlLabel","send","autoLabel","notice"]) $(name).textContent = dict[name];
+  for (const name of ["intro","urlLabel","send","autoLabel","notice","scan","linksHelp","sendSelected"]) $(name).textContent = dict[name];
   $("status").textContent = dict[lastStatus] || "";
   $("status").dataset.error = String(["rejected","cancelFailed","resumeFailed"].includes(lastStatus));
 }
@@ -55,3 +55,39 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (area === "local" && changes.lastStatus) { lastStatus = changes.lastStatus.newValue; render(); }
 });
 init().catch(() => { lastStatus = "rejected"; render(); });
+
+$("scan").addEventListener("click", async () => {
+  $("scan").disabled=true; $("linkList").replaceChildren();
+  try {
+    const [tab]=await chrome.tabs.query({active:true,currentWindow:true});
+    if(!tab?.id || tab.incognito) throw Error("Not a regular tab");
+    const [result]=await chrome.scripting.executeScript({target:{tabId:tab.id},func:()=>{
+      const out=new Set();
+      const ext=/\.(zip|rar|7z|tar|gz|pdf|docx?|xlsx?|pptx?|csv|epub|png|jpe?g|webp|gif|mp4|webm|mkv|mp3|wav|flac|exe|msi|iso|apk)$/i;
+      for(const el of document.querySelectorAll("a[href]")){
+        try {const u=new URL(el.href);if(["http:","https:"].includes(u.protocol)&&!u.username&&!u.password&&(el.hasAttribute("download")||ext.test(u.pathname))&&u.href.length<=16384)out.add(u.href);}catch{}
+        if(out.size>=50)break;
+      }
+      return [...out];
+    }});
+    const urls=Array.isArray(result?.result)?result.result:[];
+    $("links").hidden=urls.length===0;
+    for(const url of urls){
+      const label=document.createElement("label");label.className="directLink";
+      const input=document.createElement("input");input.type="checkbox";input.value=url;
+      const span=document.createElement("span");let name=new URL(url).pathname.split("/").pop();try{name=decodeURIComponent(name);}catch{}span.textContent=name||new URL(url).hostname;
+      label.append(input,span);$("linkList").append(label);
+    }
+    if(!urls.length){lastStatus="noLinks";render();}
+  }catch{lastStatus="scanFailed";render();}finally{$("scan").disabled=false;}
+});
+$("sendSelected").addEventListener("click", async () => {
+  const selected=[...$("linkList").querySelectorAll("input:checked")];
+  if (!selected.length) return;
+  $("sendSelected").disabled=true; let ok=0;
+  for(const input of selected){
+    try{const r=await chrome.runtime.sendMessage({type:"manualDownload",url:input.value});if(r?.ok){ok++;input.checked=false;input.disabled=true;}}catch{}
+  }
+  lastStatus=ok===selected.length?"accepted":"rejected";render();
+  $("sendSelected").disabled=false;
+});
