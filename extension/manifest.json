@@ -1,0 +1,9 @@
+{
+  "manifest_version": 3,
+  "name": "NCCFetch",
+  "version": "0.1.0",
+  "description": "Send direct HTTP(S) download links to NCCFetch.",
+  "permissions": ["nativeMessaging", "contextMenus", "downloads", "storage"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_popup": "popup.html", "default_title": "NCCFetch" }
+}

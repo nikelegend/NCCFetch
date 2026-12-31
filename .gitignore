@@ -1,0 +1,11 @@
+/target/
+*.exe
+*.pdb
+*.part
+*.assembling
+/dist/
+.env
+*.log
+.DS_Store
+Thumbs.db
+

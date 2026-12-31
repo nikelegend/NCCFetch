@@ -1,0 +1,42 @@
+# NCCFetch
+
+**Native Rust download manager for Windows · Trình quản lý tải xuống / 下载管理器**
+
+NCCFetch is an original implementation inspired by common download-manager workflows. It is not Internet Download Manager and does not claim identical speeds, protocol support, browser authentication or feature parity. It currently targets direct HTTP/HTTPS downloads.
+
+## Tính năng / 功能
+
+- Rust native desktop (egui/eframe + Windows) with Vietnamese and Simplified Chinese UI, light/dark preferences, DPI-aware layout.
+- Queue, batch URL entry, file-type categories, 1–16 connections per eligible file, file size/progress, transfer rate and ETA, pause/resume individually or all, aggregate speed limit, retries and expired-URL replacement for paused/failed items. Each file downloads to separate partial data in a unique directory next to its chosen destination; durable per-job metadata in LocalAppData/NCCFetch.
+- HTTP byte ranges are validated, not guessed. Parallel/resume only when the server confirms exact byte ranges and a compatible strong validator. Servers that do not support safe ranges use a single sequential transfer; after an interruption it may have to start again. A changed remote file cannot silently be mixed with old bytes.
+- Finished file is published only after segments have the expected lengths, and existing user files are not overwritten.
+- Chrome and Edge Manifest V3 extension: direct URL handoff, context menu, optional download interception. Native Messaging is local and origin-scoped. It does not transmit browser cookies, credentials, or page content; session-only, expired/signed links may need the original browser. No DRM or access restriction bypass.
+
+## Build (GitHub Actions only)
+
+Do **not** build on the owner's PC. On the private repository, the Windows CI workflow runs loopback tests, builds the Rust binaries and produces a portable artifact named NCCFetch-Windows-x64 containing the app, native messaging host, extension and scripts.
+
+1. Go to Actions → Windows CI & Portable Release → successful run.
+2. Download the artifact and extract the inner NCCFetch-Windows-x64.zip. Verify SHA-256 using the included checksum. Extract to a permanent folder, e.g. J:\NCCFetch\dist\NCCFetch.
+3. Run nccfetch.exe. It is a prototype unsigned binary from this repository; verify provenance before running. Do not bypass Windows security warnings.
+4. For Chrome/Edge integration follow extension/README.md. Browser permission grants/extension installation are separate from app building. Automatic interception is OFF by default; enable only if desired. Both browsers may supply different extension IDs — register only your actual installed IDs.
+
+Preferred browser workflow: context-menu handoff for a direct HTTP(S) link; if the browser's own download is already authenticated or URL expires, continue in the browser unless you have a new permitted direct URL. The program does not promise downloading streaming video platforms, protected/copyrighted media, torrents, FTP or arbitrary websites.
+
+## Crash/resume design
+
+Partial files are durable and job state is restored. Strong validation, exact Content-Range, no unsafe append on 200 responses, and atomic finalization protect against corrupted joins; when safe continuity cannot be verified, restart the transfer or surface a recoverable error. User may leave tasks paused between sessions. Processor, disk, server throttling, bandwidth and network latency determine throughput; multiple connections can help but do not guarantee IDM speeds.
+
+## Testing
+
+The GitHub workflow runs Rust unit/integration tests with a deterministic local loopback HTTP fixture (no external downloads), including segmented transfer, pause/reopen/resume, 200 fallback, resource changes and malformed range responses. Build success does not certify physical browser integration or sudden-power-off behavior on every filesystem. Before calling a release stable, test the actual portable app on Windows plus Chrome and Edge using a non-sensitive test file; compare hashes, observe reconnect, no duplicate browser download, and measure a fair single vs parallel speed comparison.
+
+## Security and privacy
+
+Only explicit HTTP(S) downloads. No automatic execution of files; choose a save location and inspect files before opening. Credentials, downloaded files, state and runtime logs are never committed. Direct URLs can contain sensitive query tokens; don't paste private URLs into bug reports. The native messaging registry is installed per user with explicit extension IDs. This repo is private.
+
+## Planned next release checks
+
+A hardened v1 would add scheduled jobs and priority management, bandwidth/deadline policies, configurable concurrent queue lanes, browser-session-aware link refresh that does not collect credentials, signed installer and extension store publication, native UI screenshot/performance QA, and additional tests. Feature parity with proprietary IDM requires those measured iterations rather than merely imitating its controls.
+
+

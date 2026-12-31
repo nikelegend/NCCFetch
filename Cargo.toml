@@ -1,0 +1,38 @@
+[package]
+name = "nccfetch"
+version = "0.1.0"
+edition = "2021"
+description = "Resumable multi-connection HTTP download manager for Windows"
+publish = false
+default-run = "nccfetch"
+
+[dependencies]
+anyhow = "1"
+directories = "6"
+eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow", "persistence"] }
+fs2 = "0.4"
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread","macros","sync","time","fs","io-util"] }
+url = "2"
+uuid = { version = "1", features = ["v4","serde"] }
+open = "5"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[[bin]]
+name = "nccfetch"
+path = "src/main.rs"
+
+[[bin]]
+name = "nccfetch_native"
+path = "src/bin/nccfetch_native.rs"
+
