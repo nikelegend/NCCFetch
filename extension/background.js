@@ -30,7 +30,7 @@ async function setup() {
   const { language = "vi" } = await chrome.storage.local.get("language");
   await api(chrome.contextMenus.removeAll.bind(chrome.contextMenus));
   chrome.contextMenus.create({
-    id: MENU, title: language === "zh-CN" ? "使用 NCCFetch 下载" : "Tải bằng NCCFetch",
+    id: MENU, title: (language === "en" || language === "zh-CN") ? "Download with NCCFetch" : "Tải bằng NCCFetch",
     contexts: ["link", "image", "audio", "video"]
   });
 }

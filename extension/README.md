@@ -9,7 +9,7 @@
     powershell -NoProfile -File .\scripts\register-native-host.ps1 -HostExe "J:\NCCFetch\release\nccfetch_native.exe" -ChromeId "<Chrome ID>" -EdgeId "<Edge ID>"
 
     Supply the actual executable path instead of the example path. Omit the argument for a browser not used. If using both browsers, supply both IDs in the same invocation. Re-register after moving the binaries or changing extension IDs.
-4. The extension popup offers Vietnamese and Simplified Chinese. Paste a public direct HTTP(S) download URL or right-click a link, image, audio or video and select NCCFetch. The native host starts the desktop app and queues a durable request. An OK badge indicates acceptance into the inbox, not that the remote download has succeeded.
+4. The extension popup offers Vietnamese and English. Paste a public direct HTTP(S) download URL or right-click a link, image, audio or video and select NCCFetch. The native host starts the desktop app and queues a durable request. An OK badge indicates acceptance into the inbox, not that the remote download has succeeded.
 
 ## Auto-capture (optional, off by default)
 

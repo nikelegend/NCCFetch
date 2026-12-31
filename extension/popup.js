@@ -9,15 +9,15 @@ const words = {
     resumeFailed:"Không giao được cho NCCFetch. Hãy tiếp tục tải thủ công trong trình duyệt.",
     sending:"Đang gửi…"
   },
-  "zh-CN": {
-    intro:"将直接下载链接发送到电脑上的 Rust 应用程序。",
-    urlLabel:"下载链接", send:"使用 NCCFetch 下载", autoLabel:"自动接管下载",
-    notice:"默认关闭。仅支持直接 HTTP(S) 文件。需要登录或浏览器会话的链接可能无法下载。",
-    accepted:"NCCFetch 已接收请求。请在应用中查看进度。",
-    rejected:"发送失败。请检查本地主机注册或使用浏览器下载。",
-    cancelFailed:"请求已接收，但无法取消浏览器下载。请检查下载列表，避免重复下载。",
-    resumeFailed:"接管失败。请在浏览器中手动恢复下载。",
-    sending:"发送中…"
+  en: {
+    intro:"Send direct links to your desktop download manager.",
+    urlLabel:"Download URL", send:"Download with NCCFetch", autoLabel:"Capture browser downloads",
+    notice:"Off by default. Direct HTTP(S) files only. Links requiring a sign-in or browser session may not work.",
+    accepted:"Link sent. Check your download in NCCFetch.",
+    rejected:"Could not send. Check the native host setup or download in the browser.",
+    cancelFailed:"NCCFetch accepted the link but the browser download could not be cancelled. Check for duplicates.",
+    resumeFailed:"Handoff failed. Resume the download in your browser.",
+    sending:"Sending…"
   }
 };
 const $ = id => document.getElementById(id);
@@ -32,7 +32,7 @@ function render() {
 }
 async function init() {
   const data = await chrome.storage.local.get(["language","autoCapture","lastStatus"]);
-  lang = data.language in words ? data.language : "vi";
+  lang = data.language === "zh-CN" ? "en" : data.language in words ? data.language : "vi";
   lastStatus = data.lastStatus || "";
   $("auto").checked = data.autoCapture === true;
   render();

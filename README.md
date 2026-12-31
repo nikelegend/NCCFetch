@@ -1,12 +1,12 @@
 # NCCFetch
 
-**Native Rust download manager for Windows · Trình quản lý tải xuống / 下载管理器**
+**Native Rust download manager for Windows · Trình quản lý tải xuống**
 
 NCCFetch is an original implementation inspired by common download-manager workflows. It is not Internet Download Manager and does not claim identical speeds, protocol support, browser authentication or feature parity. It currently targets direct HTTP/HTTPS downloads.
 
-## Tính năng / 功能
+## Tính năng / Features
 
-- Rust native desktop (egui/eframe + Windows) with Vietnamese and Simplified Chinese UI, light/dark preferences, DPI-aware layout.
+- Rust native desktop (egui/eframe + Windows) with Vietnamese and English UI, light/dark preferences, DPI-aware layout.
 - Queue, batch URL entry, file-type categories, 1–16 connections per eligible file, file size/progress, transfer rate and ETA, pause/resume individually or all, aggregate speed limit, retries and expired-URL replacement for paused/failed items. Each file downloads to separate partial data in a unique directory next to its chosen destination; durable per-job metadata in LocalAppData/NCCFetch.
 - HTTP byte ranges are validated, not guessed. Parallel/resume only when the server confirms exact byte ranges and a compatible strong validator. Servers that do not support safe ranges use a single sequential transfer; after an interruption it may have to start again. A changed remote file cannot silently be mixed with old bytes.
 - Finished file is published only after segments have the expected lengths, and existing user files are not overwritten.
@@ -14,7 +14,7 @@ NCCFetch is an original implementation inspired by common download-manager workf
 
 ## Build (GitHub Actions only)
 
-Do **not** build on the owner's PC. On the private repository, the Windows CI workflow runs loopback tests, builds the Rust binaries and produces a portable artifact named NCCFetch-Windows-x64 containing the app, native messaging host, extension and scripts.
+Do **not** build on the owner's PC. On the public repository, the Windows CI workflow runs loopback tests, builds the Rust binaries and produces a portable artifact named NCCFetch-Windows-x64 containing the app, native messaging host, extension and scripts.
 
 1. Go to Actions → Windows CI & Portable Release → successful run.
 2. Download the artifact and extract the inner NCCFetch-Windows-x64.zip. Verify SHA-256 using the included checksum. Extract to a permanent folder, e.g. J:\NCCFetch\dist\NCCFetch.
@@ -33,10 +33,8 @@ The GitHub workflow runs Rust unit/integration tests with a deterministic local 
 
 ## Security and privacy
 
-Only explicit HTTP(S) downloads. No automatic execution of files; choose a save location and inspect files before opening. Credentials, downloaded files, state and runtime logs are never committed. Direct URLs can contain sensitive query tokens; don't paste private URLs into bug reports. The native messaging registry is installed per user with explicit extension IDs. This repo is private.
+Only explicit HTTP(S) downloads. No automatic execution of files; choose a save location and inspect files before opening. Credentials, downloaded files, state and runtime logs are never committed. Direct URLs can contain sensitive query tokens; don't paste private URLs into bug reports. The native messaging registry is installed per user with explicit extension IDs. This repository is public. Do not disclose private URLs or user data.
 
 ## Planned next release checks
 
 A hardened v1 would add scheduled jobs and priority management, bandwidth/deadline policies, configurable concurrent queue lanes, browser-session-aware link refresh that does not collect credentials, signed installer and extension store publication, native UI screenshot/performance QA, and additional tests. Feature parity with proprietary IDM requires those measured iterations rather than merely imitating its controls.
-
-

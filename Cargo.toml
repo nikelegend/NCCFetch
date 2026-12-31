@@ -1,6 +1,6 @@
 [package]
 name = "nccfetch"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Resumable multi-connection HTTP download manager for Windows"
 publish = false
@@ -23,6 +23,9 @@ url = "2"
 uuid = { version = "1", features = ["v4","serde"] }
 open = "5"
 
+[build-dependencies]
+winresource = "0.1"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
@@ -35,4 +38,3 @@ path = "src/main.rs"
 [[bin]]
 name = "nccfetch_native"
 path = "src/bin/nccfetch_native.rs"
-

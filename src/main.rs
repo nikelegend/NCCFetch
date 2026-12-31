@@ -12,7 +12,7 @@ fn main() {
         eprintln!("NCCFetch: {error:#}");
         let _ = rfd::MessageDialog::new()
             .set_title("NCCFetch")
-            .set_description(format!("Không thể khởi động / 无法启动\n{error:#}"))
+            .set_description(format!("Không thể khởi động / Unable to start\n{error:#}"))
             .set_level(rfd::MessageLevel::Error)
             .show();
     }
@@ -33,7 +33,8 @@ fn start() -> Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1100.0, 700.0])
-            .with_min_inner_size([760.0, 490.0])
+            .with_min_inner_size([760.0, 520.0])
+            .with_icon(eframe::egui::IconData { rgba: include_bytes!("../assets/nccfetch.rgba").to_vec(), width: 256, height: 256 })
             .with_title("NCCFetch"),
         ..Default::default()
     };
@@ -44,4 +45,3 @@ fn start() -> Result<()> {
     drop(instance);
     result.map_err(|e|anyhow::anyhow!(e.to_string()))
 }
-
