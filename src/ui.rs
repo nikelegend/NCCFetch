@@ -49,6 +49,7 @@ pub struct App {
     first_frame: bool,
     new_priority: Priority,
     delay_minutes: u64,
+    folder_picker: Option<Receiver<Option<PathBuf>>>,
     update_check: Option<Receiver<Result<Option<Release>,String>>>,
     update_download: Option<Receiver<Result<PathBuf,String>>>,
     release: Option<Release>,
@@ -67,9 +68,23 @@ impl App {
         manager.set_max_concurrent(preferences.concurrent_files.clamp(1,4));
         manager.set_speed_limit((preferences.speed_limit_kib > 0).then_some(preferences.speed_limit_kib));
         Self { manager, preferences, settings_dir, filter: Filter::All, category: Category::All, url: String::new(), search: String::new(), message: None,
-            remove_confirmation: None, update_url_dialog: None, show_add: false, show_settings: false, selected_job: None, details_job: None, first_frame: true, new_priority: Priority::Normal, delay_minutes: 0, update_check: None, update_download: None, release: None, last_update_check: None, update_status: String::new(), last_bridge_check: Instant::now() - Duration::from_millis(500) }
+            remove_confirmation: None, update_url_dialog: None, show_add: false, show_settings: false, selected_job: None, details_job: None, first_frame: true, new_priority: Priority::Normal, delay_minutes: 0, folder_picker: None, update_check: None, update_download: None, release: None, last_update_check: None, update_status: String::new(), last_bridge_check: Instant::now() - Duration::from_millis(500) }
     }
 
+    fn pick_download_folder(&mut self) {
+        if self.folder_picker.is_some(){return;}
+        let (tx,rx)=mpsc::channel();let initial=self.preferences.folder.clone();
+        self.folder_picker=Some(rx);
+        std::thread::spawn(move ||{let _=tx.send(rfd::FileDialog::new().set_directory(initial).pick_folder());});
+    }
+    fn poll_folder_picker(&mut self) {
+        let result=self.folder_picker.as_ref().map(|rx|rx.try_recv());
+        match result{
+            Some(Ok(path))=>{self.folder_picker=None;if let Some(path)=path{self.preferences.folder=path;self.save_preferences();}},
+            Some(Err(mpsc::TryRecvError::Disconnected))=>{self.folder_picker=None;},
+            _=>{}
+        }
+    }
     fn check_updates(&mut self) {
         if self.update_check.is_some() || self.update_download.is_some() {return;}
         let (tx,rx)=mpsc::channel();
@@ -195,6 +210,7 @@ impl App {
         let locale = self.preferences.locale;
         let dark = self.preferences.dark;
         let colors = Palette::new(dark);
+        self.poll_folder_picker();
         self.poll_updates();
         if self.last_bridge_check.elapsed() >= Duration::from_millis(500) {
             self.last_bridge_check = Instant::now();
@@ -407,11 +423,7 @@ impl App {
                     ui.horizontal(|ui| {
                         let folder_text = self.preferences.folder.display().to_string();
                         ui.add_sized([218.0, 26.0], egui::Label::new(RichText::new(&folder_text).size(12.0).color(colors.muted)).truncate()).on_hover_text(folder_text);
-                        if ui.button(tr(locale, "Thay đổi…", "Change…")).clicked() {
-                            if let Some(path) = rfd::FileDialog::new().set_directory(&self.preferences.folder).pick_folder() {
-                                self.preferences.folder = path; self.save_preferences();
-                            }
-                        }
+                        if ui.add_enabled(self.folder_picker.is_none(),egui::Button::new(tr(locale,"Thay đổi…","Change…"))).clicked(){self.pick_download_folder();}
                     });
                     ui.horizontal(|ui|{
                         ui.label(tr(locale,"Ưu tiên","Priority"));
@@ -427,7 +439,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.add_space((ui.available_width()-180.0).max(0.0));
                         if ui.button(tr(locale, "Hủy", "Cancel")).clicked() { self.show_add = false; }
-                        if primary(ui, &colors, tr(locale, "Bắt đầu tải", "Start download")) {
+                        if self.folder_picker.is_none() && primary(ui, &colors, tr(locale, "Bắt đầu tải", "Start download")) {
                             self.add_download(); if self.url.is_empty() { self.show_add = false; }
                         }
                     });
@@ -963,7 +975,7 @@ mod ui_tests {
             },
             settings_dir: dir.path().to_path_buf(), filter: Filter::All, category: Category::All,
             url: String::new(), search: String::new(), message: None, remove_confirmation: None,
-            update_url_dialog: None, show_add: false, show_settings: false, selected_job: None, details_job: None, first_frame: false, new_priority: Priority::Normal, delay_minutes: 0, update_check: None, update_download: None, release: None, last_update_check: None, update_status: String::new(), last_bridge_check: Instant::now(),
+            update_url_dialog: None, show_add: false, show_settings: false, selected_job: None, details_job: None, first_frame: false, new_priority: Priority::Normal, delay_minutes: 0, folder_picker: None, update_check: None, update_download: None, release: None, last_update_check: None, update_status: String::new(), last_bridge_check: Instant::now(),
         };
         for (locale, dark, width, height) in [(Locale::Vi, false, 810.0, 430.0), (Locale::En, true, 700.0, 390.0)] {
             app.preferences.locale = locale; app.preferences.dark = dark; apply_theme(&ctx, dark, app.preferences.motion);

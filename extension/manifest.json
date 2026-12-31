@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "NCCFetch",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Send direct HTTP(S) download links to NCCFetch.",
   "permissions": [
     "nativeMessaging",
