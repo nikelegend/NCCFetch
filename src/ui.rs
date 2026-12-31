@@ -260,7 +260,7 @@ impl App {
                 });
             }
             ui.add_space(6.0);
-            egui::Frame::new().fill(colors.panel).stroke(Stroke::new(1.0,colors.border)).corner_radius(9.0)
+            egui::Frame::new().fill(colors.panel).stroke(Stroke::new(1.0_f32,colors.border)).corner_radius(9.0)
                 .inner_margin(egui::Margin::same(3)).show(ui,|ui|{
                 let width=(ui.available_width()-9.0).max(310.0);
                 let (head,_)=ui.allocate_exact_size(egui::vec2(width,28.0),egui::Sense::hover());
@@ -800,13 +800,13 @@ fn apply_theme(ctx: &egui::Context, dark: bool, motion: bool) {
     style.visuals.selection.stroke = Stroke::new(1.0_f32, colors.blue);
     style.visuals.widgets.inactive.weak_bg_fill = colors.panel;
     style.visuals.widgets.inactive.bg_fill = colors.panel;
-    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, colors.border);
+    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, colors.border);
     style.visuals.widgets.hovered.weak_bg_fill = colors.hover;
     style.visuals.widgets.hovered.bg_fill = colors.hover;
-    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, colors.blue);
+    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, colors.blue);
     style.visuals.widgets.active.weak_bg_fill = colors.selected;
     style.visuals.widgets.active.bg_fill = colors.selected;
-    style.visuals.widgets.active.bg_stroke = Stroke::new(1.0, colors.blue);
+    style.visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, colors.blue);
     for widget in [&mut style.visuals.widgets.inactive, &mut style.visuals.widgets.hovered, &mut style.visuals.widgets.active, &mut style.visuals.widgets.open] { widget.corner_radius = egui::CornerRadius::same(8); }
     style.visuals.extreme_bg_color = colors.panel;
     style.visuals.faint_bg_color = colors.hover;

@@ -24,6 +24,8 @@ impl Server {
 impl Drop for Server {fn drop(&mut self){self.stop.store(true, Ordering::Relaxed);if let Some(j)=self.worker.take(){let _=j.join();}}}
 
 fn serve(mut socket:TcpStream, behavior:Behavior, throttle:bool, changed:Arc<AtomicBool>, starts:Arc<Mutex<Vec<(u64,u64)>>>, payload:Arc<Vec<u8>>, alternate:Arc<Vec<u8>>,dropped:Arc<AtomicBool>)->std::io::Result<()> {
+    // Winsock accepts may inherit the listener's nonblocking mode. The fixture's synchronous read/write expects a blocking socket.
+    socket.set_nonblocking(false)?;
     socket.set_nodelay(true)?;socket.set_read_timeout(Some(Duration::from_secs(5)))?;
     socket.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut headers=Vec::new();let mut chunk=[0u8;1024];
