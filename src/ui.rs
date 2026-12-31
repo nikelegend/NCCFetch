@@ -453,7 +453,7 @@ impl Palette {
     }
 }
 fn card(colors: &Palette) -> egui::Frame {
-    egui::Frame::new().fill(colors.panel).stroke(Stroke::new(1.0, colors.border))
+    egui::Frame::new().fill(colors.panel).stroke(Stroke::new(1.0_f32, colors.border))
         .corner_radius(12.0).inner_margin(egui::Margin::same(12))
 }
 fn metric(ui: &mut egui::Ui, colors: &Palette, name: &str, value: &str, accent: Color32) {
@@ -566,7 +566,7 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
     style.visuals.panel_fill = colors.background;
     style.visuals.window_fill = colors.panel;
     style.visuals.selection.bg_fill = colors.selected;
-    style.visuals.selection.stroke = Stroke::new(1.0, colors.blue);
+    style.visuals.selection.stroke = Stroke::new(1.0_f32, colors.blue);
     style.spacing.item_spacing = egui::vec2(8.0, 7.0);
     style.spacing.button_padding = egui::vec2(10.0, 6.0);
     style.animation_time = 0.16;
