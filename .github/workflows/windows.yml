@@ -37,15 +37,16 @@ jobs:
           Get-Content extension/manifest.json -Raw | ConvertFrom-Json | Out-Null
           node --check extension/background.js
           node --check extension/popup.js
+          node --test tests/extension-background.test.cjs
           Get-ChildItem scripts/*.ps1 | ForEach-Object {
             $tokens = $null; $errors = $null
             [System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$tokens, [ref]$errors) | Out-Null
             if ($errors.Count -gt 0) { throw "Invalid PowerShell syntax: $($_.Name)" }
           }
       - name: Unit and loopback integration tests
-        run: cargo test --all-targets
+        run: cargo test --locked --all-targets
       - name: Build native binaries
-        run: cargo build --release --bins
+        run: cargo build --locked --release --bins
       - name: Package portable Windows app and extension
         shell: pwsh
         run: |
@@ -75,5 +76,3 @@ jobs:
           name: Cargo-lock
           path: Cargo.lock
           retention-days: 14
-
-

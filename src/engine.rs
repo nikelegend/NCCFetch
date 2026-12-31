@@ -1,10 +1,16 @@
 use anyhow::{anyhow,bail,Context,Result};
-use futures_util::{future::join_all,StreamExt};
+use futures_util::{stream,StreamExt};
 use reqwest::{header,Client,StatusCode};
 use serde::{Deserialize,Serialize};
 use sha2::{Digest,Sha256};
 use std::{fs::{self,File,OpenOptions},io::{Read,Write},path::{Path,PathBuf},sync::{Arc,Condvar,Mutex,atomic::{AtomicBool,AtomicU64,Ordering}},thread,time::{Duration,Instant}};
 use uuid::Uuid;
+
+// Durable chunk geometry is fixed for each job, independent of connection
+// ownership. A bounded pool gives faster connections more work automatically.
+const MAX_CONNECTIONS: usize = 16;
+const MAX_CHUNKS: usize = MAX_CONNECTIONS * 8;
+const MIN_CHUNK_BYTES: u64 = 1024 * 1024;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 pub enum Status {Queued,Probing,Downloading,Pausing,Paused,Completed,Failed}
@@ -33,7 +39,7 @@ impl Job {
         id:self.id.clone(),url:self.url.clone(),filename:self.filename.clone(),
         destination:self.destination.clone(),status:self.status,downloaded:self.downloaded,
         total:self.total,speed_bps:self.speed,error:self.error.clone(),
-        segments:self.plan.as_ref().map(|p|p.ranges.len().max(1)).unwrap_or(self.connections),
+        segments:self.plan.as_ref().map(|p|p.ranges.len().min(self.connections).max(1)).unwrap_or(self.connections),
     }}
 }
 struct State {jobs:Vec<Job>,active:Option<(String,Arc<AtomicBool>)>,stop:bool}
@@ -63,6 +69,10 @@ impl DownloadManager {
             let mut j:Job=serde_json::from_slice(&fs::read(&p)?).with_context(||format!("Invalid download record {}",p.display()))?;
             if j.id!=id || !j.folder.is_absolute() || j.destination.parent()!=Some(j.folder.as_path()) || j.destination.file_name().and_then(|x|x.to_str())!=Some(j.filename.as_str()) {
                 bail!("Invalid download record paths: {}",p.display());
+            }
+            j.connections=j.connections.clamp(1,MAX_CONNECTIONS);
+            if j.plan.as_ref().is_some_and(|p|!p.ranges.is_empty()&&!valid_range_plan(p)){
+                bail!("Invalid stored range plan: {}",p.display());
             }
             if matches!(j.status,Status::Queued|Status::Probing|Status::Downloading|Status::Pausing){j.status=Status::Paused;}
             if j.status!=Status::Completed {
@@ -95,7 +105,7 @@ impl DownloadManager {
         let id=Uuid::new_v4().to_string();
         let candidate=parsed.path_segments().and_then(|mut i|i.next_back()).unwrap_or("download");
         let filename=unique_name(&s,&folder,&safe_name(&percent_decode(candidate)),&id);
-        let j=Job{id:id.clone(),url,folder:folder.clone(),destination:folder.join(&filename),filename,status:Status::Queued,connections:connections.clamp(1,16),downloaded:0,total:None,error:None,plan:None,publish_hash:None,speed:0.0};
+        let j=Job{id:id.clone(),url,folder:folder.clone(),destination:folder.join(&filename),filename,status:Status::Queued,connections:connections.clamp(1,MAX_CONNECTIONS),downloaded:0,total:None,error:None,plan:None,publish_hash:None,speed:0.0};
         save(&self.0.shared.dir,&j)?;
         s.jobs.push(j);
         self.0.shared.wake.notify_one();Ok(id)
@@ -242,7 +252,7 @@ fn part_progress(j:&Job)->Result<u64>{
 }
 fn clear_parts(j:&Job)->Result<()>{
     if !ensure_part_dir(j,false)?{return Ok(());}
-    for i in 0..16 {let p=part_path(j,i);if normal_file(&p)?{fs::remove_file(p)?;}}
+    for i in 0..MAX_CHUNKS {let p=part_path(j,i);if normal_file(&p)?{fs::remove_file(p)?;}}
     for e in fs::read_dir(j.part_dir())? {let p=e?.path();if p.file_name().and_then(|n|n.to_str()).is_some_and(|n|n.starts_with("assembled-"))&&normal_file(&p)?{fs::remove_file(p)?;}}
     Ok(())
 }
@@ -250,8 +260,8 @@ fn cleanup(j:&Job)->Result<()>{
     if !ensure_part_dir(j,false)?{return Ok(());}
     clear_parts(j)?;
     let dir=j.part_dir();
-    let mut entries=fs::read_dir(&dir)?;
-    if entries.all(|e|e.is_ok_and(|e|e.file_name()=="owner")){fs::remove_file(dir.join("owner"))?;fs::remove_dir(dir)?;}
+    let only_owner=fs::read_dir(&dir)?.all(|e|e.is_ok_and(|e|e.file_name()=="owner"));
+    if only_owner{fs::remove_file(dir.join("owner"))?;fs::remove_dir(dir)?;}
     Ok(())
 }
 fn file_hash(p:&Path)->Result<String>{
@@ -289,11 +299,29 @@ fn suggested_name(h:&header::HeaderMap)->Option<String>{
 }
 fn split_ranges(total:u64,connections:usize)->Vec<Part>{
     if total==0{return Vec::new();}
-    let n=(connections as u64).min(total.div_ceil(1024*1024)).max(1);
+    // Up to eight rounds of tasks per worker, without creating thousands of
+    // file handles or requests for large files. Single-connection mode stays
+    // sequential within the validated range.
+    let workers=connections.clamp(1,MAX_CONNECTIONS);
+    let max=if workers==1{1}else{workers*8};
+    let n=(max as u64).min(total.div_ceil(MIN_CHUNK_BYTES)).max(1);
     (0..n).map(|i|{
         let q=total/n;let r=total%n;
         let start=i*q+i.min(r);let len=q+u64::from(i<r);Part{start,end:start+len-1}
     }).collect()
+}
+fn valid_range_plan(p:&Plan)->bool{
+    let Some(total)=p.total else{return false;};
+    if total==0||p.etag.is_none()||p.ranges.is_empty()||p.ranges.len()>MAX_CHUNKS{return false;}
+    let mut next=0;
+    for part in &p.ranges{
+        if part.start!=next||part.end<part.start||part.end>=total{return false;}
+        next=part.end+1;
+    }
+    next==total
+}
+fn same_validated_resource(old:&Plan,new:&Plan)->bool{
+    valid_range_plan(old)&&valid_range_plan(new)&&old.url==new.url&&old.etag==new.etag&&old.total==new.total
 }
 async fn probe(client:&Client,j:&Job,flag:&AtomicBool)->Result<(Plan,Option<String>,Option<reqwest::Response>)>{
     let r=send(client.get(&j.url).header(header::RANGE,"bytes=0-0").header(header::ACCEPT_ENCODING,"identity"),flag).await?;
@@ -304,7 +332,7 @@ async fn probe(client:&Client,j:&Job,flag:&AtomicBool)->Result<(Plan,Option<Stri
         let (a,b,total)=content_range(r.headers()).ok_or_else(||anyhow!("Invalid probe Content-Range"))?;
         if a!=0||b!=0||r.content_length().is_some_and(|n|n!=1){bail!("Invalid probe range");}
         let etag=strong_etag(r.headers());
-        let ranges=if etag.is_some(){split_ranges(total,j.connections)}else{Vec::new()};
+        let ranges=if etag.is_some()&&r.content_length()==Some(1){split_ranges(total,j.connections)}else{Vec::new()};
         return Ok((Plan{url,etag,total:Some(total),ranges},name,None));
     }
     if r.status()==StatusCode::RANGE_NOT_SATISFIABLE && r.headers().get(header::CONTENT_RANGE).and_then(|x|x.to_str().ok())==Some("bytes */0"){
@@ -333,6 +361,10 @@ struct Progress {base:u64,start:Instant}
 fn progress(shared:&Shared,id:&str,n:u64,p:&Progress){
     let mut s=shared.state.lock().unwrap();if let Some(j)=s.jobs.iter_mut().find(|x|x.id==id){j.downloaded=j.downloaded.saturating_add(n);j.speed=j.downloaded.saturating_sub(p.base) as f64/p.start.elapsed().as_secs_f64().max(0.2);}
 }
+fn rewind_progress(shared:&Shared,id:&str,n:u64){
+    let mut s=shared.state.lock().unwrap();
+    if let Some(j)=s.jobs.iter_mut().find(|x|x.id==id){j.downloaded=j.downloaded.saturating_sub(n);}
+}
 async fn fetch_range(shared:&Shared,client:&Client,j:&Job,p:&Plan,i:usize,part:&Part,flag:&AtomicBool,rate:&Progress)->Result<()>{
     let path=part_path(j,i);let size=part.end-part.start+1;
     for attempt in 0..5u32{
@@ -349,17 +381,32 @@ async fn fetch_range(shared:&Shared,client:&Client,j:&Job,p:&Plan,i:usize,part:&
                 bail!("Remote range or validator changed; refusing to append");
             }
             identity(&r)?;let remaining=size-have;
-            if r.content_length().is_some_and(|n|n!=remaining){bail!("Invalid response length");}
+            if r.content_length()!=Some(remaining){bail!("Missing or invalid range response length");}
             let mut f=OpenOptions::new().create(true).append(true).open(&path)?;
             let mut received=0u64;let mut stream=r.bytes_stream();
-            loop{
-                let next=tokio::select!{x=stream.next()=>x,_=cancelled(flag)=>{if received==remaining{f.set_len(have)?;}f.sync_all()?;bail!("Paused");}};
-                let Some(chunk)=next else{break;};
-                let chunk=match chunk{Ok(c)=>c,Err(e)=>{if received==remaining{f.set_len(have)?;f.sync_all()?;}return Err(e.into());}};
-                if chunk.len() as u64>remaining-received {f.set_len(have)?;f.sync_all()?;bail!("Range response exceeded expected length");}
-                for bytes in chunk.chunks(16*1024){throttle(shared,bytes.len(),flag).await?;f.write_all(bytes)?;received+=bytes.len() as u64;progress(shared,&j.id,bytes.len() as u64,rate);}
+            let transfer:Result<()>=async{
+                loop{
+                    let next=tokio::select!{x=stream.next()=>x,_=cancelled(flag)=>bail!("Paused")};
+                    let Some(chunk)=next else{break;};
+                    let chunk=chunk?;
+                    if chunk.len() as u64>remaining-received {
+                        f.set_len(have)?;rewind_progress(shared,&j.id,received);received=0;
+                        bail!("Range response exceeded expected length");
+                    }
+                    for bytes in chunk.chunks(16*1024){
+                        throttle(shared,bytes.len(),flag).await?;
+                        f.write_all(bytes)?;received+=bytes.len() as u64;progress(shared,&j.id,bytes.len() as u64,rate);
+                    }
+                }
+                if received!=remaining{bail!("Incomplete range response");}Ok(())
+            }.await;
+            // Preserve a verified prefix on retry/pause, including a pause
+            // during speed limiting. Never trust a fully-sized failed response.
+            if transfer.is_err()&&received==remaining{
+                f.set_len(have)?;rewind_progress(shared,&j.id,received);
             }
-            f.sync_all()?;if received!=remaining{bail!("Incomplete range response");}Ok(())
+            f.sync_all()?;
+            transfer
         }.await;
         match result {Ok(())=>return Ok(()),Err(e)=>{running(flag)?;if attempt==4{return Err(e);}tokio::select!{_=tokio::time::sleep(Duration::from_millis(250u64<<attempt))=>{},_=cancelled(flag)=>bail!("Paused")}}}
     }unreachable!()
@@ -404,7 +451,10 @@ async fn fetch_whole_attempt(shared:&Shared,client:&Client,j:&Job,p:&Plan,flag:&
     f.sync_all()?;if expected.is_some_and(|x|x!=n){bail!("Incomplete response");}Ok(n)
 }
 async fn download(shared:&Shared,client:&Client,j:&mut Job,flag:&AtomicBool)->Result<()>{
-    running(flag)?;let (p,name,first)=probe(client,j,flag).await?;running(flag)?;
+    running(flag)?;let (mut p,name,first)=probe(client,j,flag).await?;running(flag)?;
+    // Preserve the exact saved geometry when identity matches, including
+    // legacy one-segment-per-worker jobs. Never reinterpret existing bytes.
+    if let Some(old)=&j.plan{if same_validated_resource(old,&p){p=old.clone();}}
     if j.plan.is_none(){
         if let Some(name)=name {let s=shared.state.lock().unwrap();j.filename=unique_name(&s,&j.folder,&name,&j.id);j.destination=j.folder.join(&j.filename);}
     }
@@ -415,8 +465,33 @@ async fn download(shared:&Shared,client:&Client,j:&mut Job,flag:&AtomicBool)->Re
     j.publish_hash=None;j.plan=Some(p.clone());j.total=p.total;j.downloaded=part_progress(j)?;j.status=Status::Downloading;j.error=None;sync(shared,j)?;
     *shared.rate_clock.lock().unwrap()=Instant::now();let rate=Progress{base:j.downloaded,start:Instant::now()};
     let total=if p.ranges.is_empty(){fetch_whole(shared,client,j,&p,flag,first).await?}else{
-        let results=join_all(p.ranges.iter().enumerate().map(|(i,part)|fetch_range(shared,client,j,&p,i,part,flag,&rate))).await;
-        for r in results{r?;}p.total.ok_or_else(||anyhow!("Missing range total"))?
+        let tasks=p.ranges.iter().enumerate().filter_map(|(i,part)|{
+            // Finished chunks need no connection. Retain their persisted files.
+            match part_len(&part_path(j,i)){
+                Ok(n) if n==part.end-part.start+1=>None,
+                Ok(n) if n<part.end-part.start+1=>Some(Ok((i,part))),
+                Ok(_)=>Some(Err(anyhow!("Invalid partial chunk size"))),
+                Err(e)=>Some(Err(e)),
+            }
+        }).collect::<Result<Vec<_>>>()?;
+        // No per-lane fixed assignment: each finished task immediately frees
+        // its connection slot for the next unfinished durable chunk. The
+        // bounded stream owns all live tasks until they finish, including pause.
+        let stop_queue=AtomicBool::new(false);
+        let workers=j.connections.clamp(1,MAX_CONNECTIONS);
+        let job=&*j;let plan=&p;let meter=&rate;let stop=&stop_queue;
+        let mut tasks=stream::iter(tasks).map(move|(i,part)|async move{
+            if stop.load(Ordering::Acquire){return Ok(());}
+            let result=fetch_range(shared,client,job,plan,i,part,flag,meter).await;
+            if result.is_err(){stop.store(true,Ordering::Release);}
+            result
+        }).buffer_unordered(workers);
+        let mut first_error=None;
+        while let Some(result)=tasks.next().await{
+            if let Err(e)=result{if first_error.is_none(){first_error=Some(e);}}
+        }
+        if let Some(e)=first_error{return Err(e);}
+        p.total.ok_or_else(||anyhow!("Missing range total"))?
     };
     running(flag)?;
     let mut out=tempfile::Builder::new().prefix("assembled-").tempfile_in(j.part_dir())?;
@@ -444,6 +519,3 @@ mod tests{
     #[test]fn ranges_cover_file(){let p=split_ranges(10_000_003,8);assert_eq!(p[0].start,0);assert_eq!(p.last().unwrap().end,10_000_002);for w in p.windows(2){assert_eq!(w[0].end+1,w[1].start);}}
     #[test]fn names_are_safe(){assert_eq!(safe_name("CON.txt"),"_CON.txt");assert_eq!(safe_name("../a:b"),"_a_b");assert_eq!(safe_name("  . "),"download");}
 }
-
-
-

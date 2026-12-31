@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::{fs, io::{Read, Write}, net::{Shutdown, TcpListener, TcpStream}, path::Path, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, thread, time::{Duration, Instant}};
 
 #[derive(Clone, Copy)]
-enum Behavior { Ranges, IgnoreRanges, IgnoreRangesDropFirst, MalformedRange }
+enum Behavior { Ranges, IgnoreRanges, IgnoreRangesDropFirst, MalformedRange, UnevenRanges, DropRangeFirst }
 struct Server { url: String, stop: Arc<AtomicBool>, changed: Arc<AtomicBool>, dropped: Arc<AtomicBool>, starts: Arc<Mutex<Vec<(u64,u64)>>>, worker: Option<thread::JoinHandle<()>>, payload: Arc<Vec<u8>>, alternate: Arc<Vec<u8>> }
 impl Server {
     fn new(size:usize, behavior:Behavior, throttle: bool)->Self {
@@ -48,7 +48,18 @@ fn serve(mut socket:TcpStream, behavior:Behavior, throttle:bool, changed:Arc<Ato
     let len=end-start+1;
     write!(socket,"HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: {len}\r\nETag: {etag}\r\nAccept-Ranges: {}\r\n{content_range}\r\n",if accepts{"bytes"}else{"none"})?;
     if method=="HEAD"{return Ok(())}
-    let body_end=if matches!(behavior,Behavior::IgnoreRangesDropFirst)&&!dropped.swap(true,Ordering::AcqRel){start+len/2}else{end+1};
+    // The first range stays blocked until a different worker starts a third
+    // range. A fixed two-lane assignment cannot release this barrier.
+    if matches!(behavior,Behavior::UnevenRanges)&&partial&&start==0&&end>0{
+        let began=Instant::now();
+        while starts.lock().unwrap().iter().filter(|(a,b)|*b>*a).map(|(a,_)|*a).collect::<std::collections::HashSet<_>>().len()<3{
+            if began.elapsed()>Duration::from_secs(8){return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"worker was not replenished"));}
+            thread::sleep(Duration::from_millis(10));
+        }
+        dropped.store(true,Ordering::Release); // barrier was released
+    }
+    let interrupt=matches!(behavior,Behavior::IgnoreRangesDropFirst)||(matches!(behavior,Behavior::DropRangeFirst)&&partial&&start==0&&end>0);
+    let body_end=if interrupt&&!dropped.swap(true,Ordering::AcqRel){start+len/2}else{end+1};
     // Pace even the fast path on Windows so the fixture does not close while
     // its send buffer is still full. Retain deliberate truncation only above.
     for part in data[start..body_end].chunks(8192){
@@ -70,7 +81,7 @@ fn finished(m:&DownloadManager,id:&str)->nccfetch::engine::DownloadSnapshot{wait
 fn checksum(path:&Path)->Vec<u8>{Sha256::digest(fs::read(path).unwrap()).to_vec()}
 #[test]
 fn segmented_pause_reopen_resume_exact_bytes() {
-    let server=Server::new(4*1024*1024,Behavior::Ranges,true);
+    let server=Server::new(8*1024*1024,Behavior::Ranges,true);
     let tmp=tempfile::tempdir().unwrap();let state=tmp.path().join("state");let dest=tmp.path().join("downloads");fs::create_dir_all(&dest).unwrap();
     let manager=DownloadManager::new(state.clone()).unwrap();let id=manager.add(server.url.clone(),dest.clone(),4).unwrap();
     wait_until(&manager,&id,Duration::from_secs(15),|d|d.downloaded>=128*1024||d.status==Status::Failed);
@@ -113,8 +124,8 @@ fn invalid_content_range_never_publishes_corrupt_file() {
     let server=Server::new(256*1024,Behavior::MalformedRange,false);
     let tmp=tempfile::tempdir().unwrap();let folder=tmp.path().join("files");fs::create_dir_all(&folder).unwrap();let manager=DownloadManager::new(tmp.path().join("state")).unwrap();
     let id=manager.add(server.url.clone(),folder,4).unwrap();let done=finished(&manager,&id);
-    if done.status==Status::Completed{assert_eq!(checksum(&done.destination),Sha256::digest(server.payload.as_slice()).to_vec());}
-    else{assert!(!done.destination.is_file());}
+    assert_eq!(done.status,Status::Failed,"malformed 206 must fail closed");
+    assert!(!done.destination.is_file());
     manager.shutdown();
 }
 
@@ -151,4 +162,66 @@ fn non_range_fixture_returns_complete_http_body() {
         assert!(header.contains(&format!("Content-Length: {}",server.payload.len())));
         assert_eq!(&response[split+4..],server.payload.as_slice(),"loopback fixture must send complete exact bytes");
     }
+}
+
+#[test]
+fn faster_worker_replenishes_before_slow_range_completes() {
+    let server=Server::new(4*1024*1024,Behavior::UnevenRanges,false);
+    let tmp=tempfile::tempdir().unwrap();let folder=tmp.path().join("files");
+    let manager=DownloadManager::new(tmp.path().join("state")).unwrap();
+    let id=manager.add(server.url.clone(),folder,2).unwrap();
+    let done=finished(&manager,&id);
+    assert_eq!(done.status,Status::Completed,"{:?}",done.error);
+    assert!(server.dropped.load(Ordering::Acquire),"a free lane must start a new range before the initial blocked range completes");
+    assert_eq!(done.segments,2,"UI segment count remains connection count");
+    assert_eq!(checksum(&done.destination),Sha256::digest(server.payload.as_slice()).to_vec());
+    manager.shutdown();
+}
+
+#[test]
+fn interrupted_range_retries_from_its_durable_prefix() {
+    let server=Server::new(4*1024*1024,Behavior::DropRangeFirst,false);
+    let tmp=tempfile::tempdir().unwrap();let folder=tmp.path().join("files");
+    let manager=DownloadManager::new(tmp.path().join("state")).unwrap();
+    let id=manager.add(server.url.clone(),folder,2).unwrap();
+    let done=finished(&manager,&id);
+    assert!(server.dropped.load(Ordering::Acquire),"fixture must interrupt a range");
+    assert_eq!(done.status,Status::Completed,"{:?}",done.error);
+    let starts=server.starts.lock().unwrap();
+    assert!(starts.iter().any(|(a,b)|*a>0&&*a<1024*1024&&*b==1024*1024-1),"retry must request a nonzero offset within interrupted chunk; got {:?}",*starts);
+    assert_eq!(checksum(&done.destination),Sha256::digest(server.payload.as_slice()).to_vec());
+    assert_eq!(done.downloaded,server.payload.len() as u64);
+    manager.shutdown();
+}
+
+#[test]
+fn legacy_fixed_ranges_resume_without_reinterpreting_partial_files() {
+    let size=4*1024*1024usize;
+    let server=Server::new(size,Behavior::Ranges,false);
+    let tmp=tempfile::tempdir().unwrap();
+    let state=tmp.path().join("state");let folder=tmp.path().join("files");
+    fs::create_dir_all(&state).unwrap();fs::create_dir_all(&folder).unwrap();
+    let folder=fs::canonicalize(folder).unwrap();
+    let id=uuid::Uuid::new_v4().to_string();let part_dir=folder.join(format!(".nccfetch-{id}"));
+    fs::create_dir(&part_dir).unwrap();fs::write(part_dir.join("owner"),id.as_bytes()).unwrap();
+    let prefix=128*1024usize;let half=size/2;
+    fs::write(part_dir.join("part-0"),&server.payload[..prefix]).unwrap();
+    fs::write(part_dir.join("part-1"),&server.payload[half..]).unwrap();
+    let old=serde_json::json!({
+        "id":id,"url":server.url,"folder":folder,"filename":"fixture.bin","destination":folder.join("fixture.bin"),
+        "status":"Paused","connections":2,"downloaded":half+prefix,"total":size,
+        "error":null,"publish_hash":null,
+        "plan":{"url":server.url,"etag":"\"fixture-v1\"","total":size,
+                "ranges":[{"start":0,"end":half-1},{"start":half,"end":size-1}]}
+    });
+    fs::write(state.join(format!("{id}.json")),serde_json::to_vec(&old).unwrap()).unwrap();
+    let manager=DownloadManager::new(state).unwrap();
+    let recovered=wait_until(&manager,&id,Duration::from_secs(5),|d|d.status==Status::Paused);
+    assert_eq!(recovered.downloaded,(half+prefix) as u64);
+    manager.resume(&id).unwrap();let done=finished(&manager,&id);
+    assert_eq!(done.status,Status::Completed,"{:?}",done.error);
+    assert_eq!(checksum(&done.destination),Sha256::digest(server.payload.as_slice()).to_vec());
+    let starts=server.starts.lock().unwrap();
+    assert_eq!(starts.as_slice(),&[(0,0),(prefix as u64,(half-1) as u64)],"old chunk geometry must be preserved; completed second range must not be re-requested");
+    manager.shutdown();
 }

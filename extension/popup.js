@@ -3,8 +3,8 @@ const words = {
     intro:"Gửi liên kết tải trực tiếp tới ứng dụng Rust trên máy.",
     urlLabel:"Liên kết tải", send:"Tải với NCCFetch", autoLabel:"Tự động bắt tải xuống",
     notice:"Tắt mặc định. Chỉ dùng với tệp HTTP(S) trực tiếp. Liên kết cần đăng nhập hoặc phiên trình duyệt có thể không tải được.",
-    accepted:"NCCFetch đã nhận yêu cầu. Kiểm tra tiến trình trong ứng dụng.",
-    rejected:"Không gửi được. Kiểm tra đăng ký native host hoặc tải bằng trình duyệt.",
+    accepted:"NCCFetch đã lưu tác vụ. Kiểm tra tiến trình trong ứng dụng.",
+    rejected:"NCCFetch chưa xác nhận tác vụ. Tiếp tục tải bằng trình duyệt.",
     cancelFailed:"NCCFetch đã nhận yêu cầu nhưng không huỷ được bản tải của trình duyệt. Kiểm tra danh sách tải để tránh trùng.",
     resumeFailed:"Không giao được cho NCCFetch. Hãy tiếp tục tải thủ công trong trình duyệt.",
     sending:"Đang gửi…"
@@ -13,8 +13,8 @@ const words = {
     intro:"Send direct links to your desktop download manager.",
     urlLabel:"Download URL", send:"Download with NCCFetch", autoLabel:"Capture browser downloads",
     notice:"Off by default. Direct HTTP(S) files only. Links requiring a sign-in or browser session may not work.",
-    accepted:"Link sent. Check your download in NCCFetch.",
-    rejected:"Could not send. Check the native host setup or download in the browser.",
+    accepted:"Download queued. Check your progress in NCCFetch.",
+    rejected:"NCCFetch did not confirm the task. Continue the browser download.",
     cancelFailed:"NCCFetch accepted the link but the browser download could not be cancelled. Check for duplicates.",
     resumeFailed:"Handoff failed. Resume the download in your browser.",
     sending:"Sending…"

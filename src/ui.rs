@@ -39,6 +39,7 @@ pub struct App {
     show_settings: bool,
     selected_job: Option<String>,
     details_job: Option<String>,
+    first_frame: bool,
 }
 
 impl App {
@@ -51,7 +52,7 @@ impl App {
         apply_theme(&cc.egui_ctx, preferences.dark, preferences.motion);
         manager.set_speed_limit((preferences.speed_limit_kib > 0).then_some(preferences.speed_limit_kib));
         Self { manager, preferences, settings_dir, filter: Filter::All, category: Category::All, url: String::new(), search: String::new(), message: None,
-            remove_confirmation: None, update_url_dialog: None, show_add: false, show_settings: false, selected_job: None, details_job: None, last_bridge_check: Instant::now() - Duration::from_millis(500) }
+            remove_confirmation: None, update_url_dialog: None, show_add: false, show_settings: false, selected_job: None, details_job: None, first_frame: true, last_bridge_check: Instant::now() - Duration::from_millis(500) }
     }
 
     fn save_preferences(&mut self) {
@@ -159,6 +160,12 @@ impl App {
 
 
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::N)) { self.show_add = true; }
+        if self.first_frame {
+            self.first_frame = false;
+            if ctx.screen_rect().width() > 925.0 || ctx.screen_rect().height() > 575.0 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(810.0,430.0)));
+            }
+        }
         let compact = ctx.screen_rect().width() < 830.0;
         let search = self.search.to_lowercase();
         let visible: Vec<_> = jobs.iter().filter(|job| matches_filter(self.filter, job.status) &&
@@ -310,7 +317,7 @@ impl App {
             if let Some(job)=jobs.iter().find(|j|j.id==id) {
                 let mut open=true;
                 egui::Window::new(tr(locale,"Chi tiết tải xuống","Download details")).open(&mut open).collapsible(false).resizable(false)
-                    .default_width(350.0).anchor(egui::Align2::CENTER_CENTER,[0.0,0.0]).show(ctx,|ui|{
+                    .default_width(350.0).default_height(0.0).anchor(egui::Align2::CENTER_CENTER,[0.0,0.0]).show(ctx,|ui|{
                         ui.set_max_width(360.0);
                         if let Some(action)=job_card(ui,&colors,locale,job){self.handle_action(ctx,action,job);}
                     });
@@ -320,7 +327,7 @@ impl App {
         if self.show_add {
             let mut open = true;
             egui::Window::new(tr(locale, "Thêm tải xuống", "New download"))
-                .open(&mut open).collapsible(false).resizable(false).default_width(365.0)
+                .open(&mut open).collapsible(false).resizable(false).default_width(365.0).default_height(0.0)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
                     ui.label(RichText::new(tr(locale, "Liên kết HTTP hoặc HTTPS", "HTTP or HTTPS links")).strong().size(14.0));
                     ui.label(RichText::new(tr(locale, "Một URL mỗi dòng nếu muốn tải nhiều tệp.", "One URL per line for batch downloads.")).size(12.0).color(colors.muted));
@@ -337,12 +344,13 @@ impl App {
                             }
                         }
                     });
-                    ui.add_space(10.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space((ui.available_width()-180.0).max(0.0));
+                        if ui.button(tr(locale, "Hủy", "Cancel")).clicked() { self.show_add = false; }
                         if primary(ui, &colors, tr(locale, "Bắt đầu tải", "Start download")) {
                             self.add_download(); if self.url.is_empty() { self.show_add = false; }
                         }
-                        if ui.button(tr(locale, "Hủy", "Cancel")).clicked() { self.show_add = false; }
                     });
                 });
             if !open { self.show_add = false; }
@@ -351,7 +359,7 @@ impl App {
         if self.show_settings {
             let mut open = true;
             egui::Window::new(tr(locale, "Cài đặt NCCFetch", "NCCFetch settings"))
-                .open(&mut open).collapsible(false).resizable(false).default_width(410.0)
+                .open(&mut open).collapsible(false).resizable(false).default_width(410.0).default_height(0.0)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
                     ui.label(RichText::new(tr(locale, "Giao diện", "Appearance")).size(16.0).strong());
                     ui.add_space(8.0);
@@ -430,7 +438,7 @@ impl App {
             let mut close = false;
             let mut submit = false;
             egui::Window::new(tr(locale, "Cập nhật liên kết tải", "Update download link"))
-                .collapsible(false).resizable(true).default_width(440.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .collapsible(false).resizable(true).default_width(440.0).default_height(0.0).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
                     ui.label(RichText::new(&filename).strong());
                     ui.label(tr(locale, "Dùng liên kết mới khi URL cũ hết hạn. Dữ liệu đã tải chỉ được giữ nếu máy chủ xác nhận cùng một tệp.", "Use a fresh URL when the original expires. Existing bytes are kept only when the server confirms the same file."));
@@ -858,7 +866,7 @@ mod ui_tests {
             },
             settings_dir: dir.path().to_path_buf(), filter: Filter::All, category: Category::All,
             url: String::new(), search: String::new(), message: None, remove_confirmation: None,
-            update_url_dialog: None, show_add: false, show_settings: false, selected_job: None, details_job: None, last_bridge_check: Instant::now(),
+            update_url_dialog: None, show_add: false, show_settings: false, selected_job: None, details_job: None, first_frame: false, last_bridge_check: Instant::now(),
         };
         for (locale, dark, width, height) in [(Locale::Vi, false, 810.0, 430.0), (Locale::En, true, 700.0, 390.0)] {
             app.preferences.locale = locale; app.preferences.dark = dark; apply_theme(&ctx, dark, app.preferences.motion);
