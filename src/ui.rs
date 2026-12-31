@@ -1,5 +1,5 @@
 use crate::engine::{DownloadManager, DownloadSnapshot, Status, Priority};
-use crate::updater::{self,Release};
+use nccfetch::updater::{self,Release};
 use std::sync::mpsc::{self,Receiver};
 use std::time::{SystemTime,UNIX_EPOCH};
 use eframe::egui::{self, Color32, RichText, Stroke};
