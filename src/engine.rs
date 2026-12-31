@@ -295,7 +295,7 @@ fn split_ranges(total:u64,connections:usize)->Vec<Part>{
         let start=i*q+i.min(r);let len=q+u64::from(i<r);Part{start,end:start+len-1}
     }).collect()
 }
-async fn probe(client:&Client,j:&Job,flag:&AtomicBool)->Result<(Plan,Option<String>)>{
+async fn probe(client:&Client,j:&Job,flag:&AtomicBool)->Result<(Plan,Option<String>,Option<reqwest::Response>)>{
     let r=send(client.get(&j.url).header(header::RANGE,"bytes=0-0").header(header::ACCEPT_ENCODING,"identity"),flag).await?;
     identity(&r)?;
     let name=suggested_name(r.headers());
@@ -305,13 +305,13 @@ async fn probe(client:&Client,j:&Job,flag:&AtomicBool)->Result<(Plan,Option<Stri
         if a!=0||b!=0||r.content_length().is_some_and(|n|n!=1){bail!("Invalid probe range");}
         let etag=strong_etag(r.headers());
         let ranges=if etag.is_some(){split_ranges(total,j.connections)}else{Vec::new()};
-        return Ok((Plan{url,etag,total:Some(total),ranges},name));
+        return Ok((Plan{url,etag,total:Some(total),ranges},name,None));
     }
     if r.status()==StatusCode::RANGE_NOT_SATISFIABLE && r.headers().get(header::CONTENT_RANGE).and_then(|x|x.to_str().ok())==Some("bytes */0"){
-        return Ok((Plan{url,etag:None,total:Some(0),ranges:Vec::new()},name));
+        return Ok((Plan{url,etag:None,total:Some(0),ranges:Vec::new()},name,None));
     }
     if r.status()!=StatusCode::OK{bail!("HTTP probe failed: {}",r.status());}
-    Ok((Plan{url,etag:strong_etag(r.headers()),total:r.content_length(),ranges:Vec::new()},name))
+    Ok((Plan{url,etag:strong_etag(r.headers()),total:r.content_length(),ranges:Vec::new()},name,Some(r)))
 }
 async fn throttle(shared:&Shared,n:usize,flag:&AtomicBool)->Result<()>{
     let limit=shared.limit.load(Ordering::Acquire);
@@ -364,15 +364,35 @@ async fn fetch_range(shared:&Shared,client:&Client,j:&Job,p:&Plan,i:usize,part:&
         match result {Ok(())=>return Ok(()),Err(e)=>{running(flag)?;if attempt==4{return Err(e);}tokio::select!{_=tokio::time::sleep(Duration::from_millis(250u64<<attempt))=>{},_=cancelled(flag)=>bail!("Paused")}}}
     }unreachable!()
 }
-async fn fetch_whole(shared:&Shared,client:&Client,j:&Job,p:&Plan,flag:&AtomicBool,rate:&Progress)->Result<u64>{
+async fn fetch_whole(shared:&Shared,client:&Client,j:&Job,p:&Plan,flag:&AtomicBool,mut first:Option<reqwest::Response>)->Result<u64>{
+    // Consume a 200 probe directly: it already contains the entire file when
+    // the origin ignores Range. If interrupted, restart, never append unverified bytes.
+    for attempt in 0..5u32 {
+        running(flag)?;
+        let rate=Progress{base:0,start:Instant::now()};
+        let result=fetch_whole_attempt(shared,client,j,p,flag,&rate,first.take()).await;
+        match result {
+            Ok(n)=>return Ok(n),
+            Err(e)=>{
+                running(flag)?;
+                if attempt==4{return Err(e);}
+                tokio::select!{_=tokio::time::sleep(Duration::from_millis(250u64<<attempt))=>{},_=cancelled(flag)=>bail!("Paused")}
+            }
+        }
+    }
+    unreachable!()
+}
+async fn fetch_whole_attempt(shared:&Shared,client:&Client,j:&Job,p:&Plan,flag:&AtomicBool,rate:&Progress,first:Option<reqwest::Response>)->Result<u64>{
     let path=part_path(j,0);let _=normal_file(&path)?;
-    let r=send(client.get(&p.url).header(header::ACCEPT_ENCODING,"identity"),flag).await?;
+    let r=match first{Some(r)=>r,None=>send(client.get(&p.url).header(header::ACCEPT_ENCODING,"identity"),flag).await?};
     identity(&r)?;
     if r.status()!=StatusCode::OK||r.url().as_str()!=p.url{bail!("Unexpected sequential response: {}",r.status());}
     if p.etag.is_some()&&strong_etag(r.headers())!=p.etag{bail!("Remote validator changed; retry to re-probe");}
     if let (Some(a),Some(b))=(p.total,r.content_length()){if a!=b{bail!("Remote size changed");}}
     let expected=p.total.or(r.content_length());
     let mut f=OpenOptions::new().create(true).write(true).truncate(true).open(&path)?;
+    {let mut s=shared.state.lock().unwrap();if let Some(live)=s.jobs.iter_mut().find(|x|x.id==j.id){live.downloaded=0;live.speed=0.0;}}
+    *shared.rate_clock.lock().unwrap()=Instant::now();
     let mut stream=r.bytes_stream();let mut n=0u64;
     loop{
         let next=tokio::select!{x=stream.next()=>x,_=cancelled(flag)=>{f.sync_all()?;bail!("Paused");}};
@@ -384,7 +404,7 @@ async fn fetch_whole(shared:&Shared,client:&Client,j:&Job,p:&Plan,flag:&AtomicBo
     f.sync_all()?;if expected.is_some_and(|x|x!=n){bail!("Incomplete response");}Ok(n)
 }
 async fn download(shared:&Shared,client:&Client,j:&mut Job,flag:&AtomicBool)->Result<()>{
-    running(flag)?;let (p,name)=probe(client,j,flag).await?;running(flag)?;
+    running(flag)?;let (p,name,first)=probe(client,j,flag).await?;running(flag)?;
     if j.plan.is_none(){
         if let Some(name)=name {let s=shared.state.lock().unwrap();j.filename=unique_name(&s,&j.folder,&name,&j.id);j.destination=j.folder.join(&j.filename);}
     }
@@ -394,7 +414,7 @@ async fn download(shared:&Shared,client:&Client,j:&mut Job,flag:&AtomicBool)->Re
     if j.plan.as_ref()!=Some(&p)||p.ranges.is_empty(){clear_parts(j)?;}
     j.publish_hash=None;j.plan=Some(p.clone());j.total=p.total;j.downloaded=part_progress(j)?;j.status=Status::Downloading;j.error=None;sync(shared,j)?;
     *shared.rate_clock.lock().unwrap()=Instant::now();let rate=Progress{base:j.downloaded,start:Instant::now()};
-    let total=if p.ranges.is_empty(){fetch_whole(shared,client,j,&p,flag,&rate).await?}else{
+    let total=if p.ranges.is_empty(){fetch_whole(shared,client,j,&p,flag,first).await?}else{
         let results=join_all(p.ranges.iter().enumerate().map(|(i,part)|fetch_range(shared,client,j,&p,i,part,flag,&rate))).await;
         for r in results{r?;}p.total.ok_or_else(||anyhow!("Missing range total"))?
     };

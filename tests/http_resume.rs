@@ -1,29 +1,29 @@
 //! Deterministic local HTTP fixture: no external files or services.
 use nccfetch::engine::{DownloadManager, Status};
 use sha2::{Digest, Sha256};
-use std::{fs, io::{Read, Write}, net::{TcpListener, TcpStream}, path::Path, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, thread, time::{Duration, Instant}};
+use std::{fs, io::{Read, Write}, net::{Shutdown, TcpListener, TcpStream}, path::Path, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, thread, time::{Duration, Instant}};
 
 #[derive(Clone, Copy)]
-enum Behavior { Ranges, IgnoreRanges, MalformedRange }
-struct Server { url: String, stop: Arc<AtomicBool>, changed: Arc<AtomicBool>, starts: Arc<Mutex<Vec<(u64,u64)>>>, worker: Option<thread::JoinHandle<()>>, payload: Arc<Vec<u8>>, alternate: Arc<Vec<u8>> }
+enum Behavior { Ranges, IgnoreRanges, IgnoreRangesDropFirst, MalformedRange }
+struct Server { url: String, stop: Arc<AtomicBool>, changed: Arc<AtomicBool>, dropped: Arc<AtomicBool>, starts: Arc<Mutex<Vec<(u64,u64)>>>, worker: Option<thread::JoinHandle<()>>, payload: Arc<Vec<u8>>, alternate: Arc<Vec<u8>> }
 impl Server {
     fn new(size:usize, behavior:Behavior, throttle: bool)->Self {
         let listener=TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let address=listener.local_addr().unwrap();
         let stop=Arc::new(AtomicBool::new(false));let changed=Arc::new(AtomicBool::new(false));let starts=Arc::new(Mutex::new(Vec::new()));
-        let payload=Arc::new((0..size).map(|i|((i*37+17)%251) as u8).collect::<Vec<_>>());
+        let dropped=Arc::new(AtomicBool::new(false));let payload=Arc::new((0..size).map(|i|((i*37+17)%251) as u8).collect::<Vec<_>>());
         let alternate=Arc::new(payload.iter().map(|v|v^0x55).collect::<Vec<_>>());
-        let (st,ch,sr,p,a)=(stop.clone(),changed.clone(),starts.clone(),payload.clone(),alternate.clone());
+        let (st,ch,sr,p,a,d)=(stop.clone(),changed.clone(),starts.clone(),payload.clone(),alternate.clone(),dropped.clone());
         let worker=thread::spawn(move||{while !st.load(Ordering::Relaxed) {
-            match listener.accept() { Ok((socket,_))=>{let (c,s,p,a)=(ch.clone(),sr.clone(),p.clone(),a.clone());thread::spawn(move||{let _=serve(socket,behavior,throttle,c,s,p,a);});}, Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>thread::sleep(Duration::from_millis(3)),Err(_)=>break }
+            match listener.accept() { Ok((socket,_))=>{let (c,s,p,a,d)=(ch.clone(),sr.clone(),p.clone(),a.clone(),d.clone());thread::spawn(move||{let _=serve(socket,behavior,throttle,c,s,p,a,d);});}, Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>thread::sleep(Duration::from_millis(3)),Err(_)=>break }
         }});
-        Self{url:format!("http://{address}/fixture.bin"),stop,changed,starts,worker:Some(worker),payload,alternate}
+        Self{url:format!("http://{address}/fixture.bin"),stop,changed,dropped,starts,worker:Some(worker),payload,alternate}
     }
 }
 impl Drop for Server {fn drop(&mut self){self.stop.store(true, Ordering::Relaxed);if let Some(j)=self.worker.take(){let _=j.join();}}}
 
-fn serve(mut socket:TcpStream, behavior:Behavior, throttle:bool, changed:Arc<AtomicBool>, starts:Arc<Mutex<Vec<(u64,u64)>>>, payload:Arc<Vec<u8>>, alternate:Arc<Vec<u8>>)->std::io::Result<()> {
+fn serve(mut socket:TcpStream, behavior:Behavior, throttle:bool, changed:Arc<AtomicBool>, starts:Arc<Mutex<Vec<(u64,u64)>>>, payload:Arc<Vec<u8>>, alternate:Arc<Vec<u8>>,dropped:Arc<AtomicBool>)->std::io::Result<()> {
     socket.set_read_timeout(Some(Duration::from_secs(5)))?;
     socket.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut headers=Vec::new();let mut chunk=[0u8;1024];
@@ -33,7 +33,7 @@ fn serve(mut socket:TcpStream, behavior:Behavior, throttle:bool, changed:Arc<Ato
     let mut range=None;let mut if_range=None;
     for line in lines {if let Some((key,value))=line.split_once(':'){let k=key.to_ascii_lowercase();if k=="range"{range=Some(value.trim().to_owned())}if k=="if-range"{if_range=Some(value.trim().to_owned())}}}
     let version=changed.load(Ordering::Relaxed);let data=if version {alternate}else{payload};let etag=if version {"\"fixture-v2\""}else{"\"fixture-v1\""};let total=data.len();
-    let accepts=!matches!(behavior,Behavior::IgnoreRanges);
+    let accepts=!matches!(behavior,Behavior::IgnoreRanges|Behavior::IgnoreRangesDropFirst);
     let mut start=0usize;let mut end=total-1;let mut partial=false;
     if method!="HEAD"&&accepts&&if_range.as_deref().map(|x|x==etag).unwrap_or(true){
         if let Some(spec)=range.as_deref().and_then(|x|x.strip_prefix("bytes=")){
@@ -48,7 +48,7 @@ fn serve(mut socket:TcpStream, behavior:Behavior, throttle:bool, changed:Arc<Ato
     let len=end-start+1;
     write!(socket,"HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: {len}\r\nETag: {etag}\r\nAccept-Ranges: {}\r\n{content_range}\r\n",if accepts{"bytes"}else{"none"})?;
     if method=="HEAD"{return Ok(())}
-    for part in data[start..=end].chunks(8192){socket.write_all(part)?;if throttle&&len>1{thread::sleep(Duration::from_millis(9));}}
+    let body_end=if matches!(behavior,Behavior::IgnoreRangesDropFirst)&&!dropped.swap(true,Ordering::AcqRel){start+len/2}else{end+1};for part in data[start..body_end].chunks(8192){socket.write_all(part)?;if throttle&&len>1{thread::sleep(Duration::from_millis(9));}} socket.shutdown(Shutdown::Write)?;
     Ok(())
 }
 fn wait_until(m:&DownloadManager,id:&str,timeout:Duration,predicate:impl Fn(&nccfetch::engine::DownloadSnapshot)->bool)->nccfetch::engine::DownloadSnapshot {
@@ -106,3 +106,16 @@ fn invalid_content_range_never_publishes_corrupt_file() {
     manager.shutdown();
 }
 
+
+#[test]
+fn interrupted_non_range_stream_restarts_without_mixed_bytes() {
+    let server=Server::new(512*1024,Behavior::IgnoreRangesDropFirst,false);
+    let tmp=tempfile::tempdir().unwrap();let folder=tmp.path().join("files");fs::create_dir_all(&folder).unwrap();
+    let manager=DownloadManager::new(tmp.path().join("state")).unwrap();
+    let id=manager.add(server.url.clone(),folder,8).unwrap();let complete=finished(&manager,&id);
+    assert!(server.dropped.load(Ordering::Acquire),"fixture must interrupt the first stream");
+    assert_eq!(complete.status,Status::Completed,"{:?}",complete.error);
+    assert_eq!(complete.downloaded,server.payload.len() as u64);
+    assert_eq!(checksum(&complete.destination),Sha256::digest(server.payload.as_slice()).to_vec());
+    manager.shutdown();
+}
