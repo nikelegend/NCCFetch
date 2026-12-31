@@ -1,6 +1,7 @@
 const HOST = "com.ncclabs.nccfetch";
 const MENU = "nccfetch-send";
 const pending = new Set();
+const NATIVE_TIMEOUT_MS = 12000; // Host normally waits at most 8s for a GUI receipt.
 function validUrl(s) {
   try {
     const u = new URL(s);
@@ -20,11 +21,38 @@ async function status(key) {
   chrome.action.setBadgeBackgroundColor({ color: key === "accepted" ? "#20a875" : "#df6d38" });
 }
 async function send(url) {
-  if (!validUrl(url)) return false;
-  try {
-    const reply = await api(chrome.runtime.sendNativeMessage.bind(chrome.runtime), HOST, { type: "download", url });
-    return reply?.ok === true;
-  } catch { return false; }
+  if (typeof url !== "string" || !validUrl(url)) return "rejected";
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = result => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+    const timer = setTimeout(() => finish("uncertain"), NATIVE_TIMEOUT_MS);
+    try {
+      chrome.runtime.sendNativeMessage(HOST, { type: "download", url }, reply => {
+        // Read lastError even for a late callback, but never act on a late receipt.
+        const error = chrome.runtime.lastError;
+        if (settled) return;
+        if (error) {
+          // An absent host never received the request; other transport errors may
+          // occur after a durable GUI acceptance.
+          const absent = /host not found|no such native application|access.*forbidden|not registered/i.test(error.message || "");
+          finish(absent ? "rejected" : "uncertain");
+        } else if (reply?.ok === true) {
+          finish("accepted");
+        } else if (reply?.ok === false && !/did not confirm|could not confirm|timed? ?out/i.test(reply.error || "")) {
+          finish("rejected");
+        } else {
+          finish("uncertain");
+        }
+      });
+    } catch {
+      finish("uncertain");
+    }
+  });
 }
 async function setup() {
   const { language = "vi" } = await chrome.storage.local.get("language");
@@ -42,14 +70,14 @@ chrome.storage.onChanged.addListener((changes, area) => {
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId !== MENU || tab?.incognito) return;
   const url = info.linkUrl || info.srcUrl || "";
-  await status(await send(url) ? "accepted" : "rejected");
+  await status(await send(url));
 });
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   if (sender.id !== chrome.runtime.id || sender.tab?.incognito ||
       message?.type !== "manualDownload") return false;
-  send(message.url || "").then(async ok => {
-    await status(ok ? "accepted" : "rejected").catch(() => {});
-    reply({ ok });
+  send(message.url || "").then(async result => {
+    await status(result).catch(() => {});
+    reply({ ok: result === "accepted", status: result });
   });
   return true;
 });
@@ -67,14 +95,15 @@ chrome.downloads.onCreated.addListener(async item => {
     if (!current || current.state !== "in_progress" || !current.paused ||
         current.danger !== "safe") return;
     // Prefer the initial URL: redirects can contain sensitive one-time tokens.
-    accepted = await send(item.url);
+    const result = await send(item.url);
+    accepted = result === "accepted";
     if (accepted) {
       await api(chrome.downloads.cancel.bind(chrome.downloads), item.id);
       const [after] = await api(chrome.downloads.search.bind(chrome.downloads), { id: item.id });
       // A tiny original may complete during the handoff. Never delete it.
       await status(!after || after.state === "interrupted" ? "accepted" : "cancelFailed");
     } else {
-      await status("rejected");
+      await status(result);
     }
   } catch {
     await status(accepted ? "cancelFailed" : "rejected").catch(() => {});
