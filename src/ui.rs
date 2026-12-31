@@ -37,6 +37,8 @@ pub struct App {
     last_bridge_check: Instant,
     show_add: bool,
     show_settings: bool,
+    selected_job: Option<String>,
+    details_job: Option<String>,
 }
 
 impl App {
@@ -49,7 +51,7 @@ impl App {
         apply_theme(&cc.egui_ctx, preferences.dark, preferences.motion);
         manager.set_speed_limit((preferences.speed_limit_kib > 0).then_some(preferences.speed_limit_kib));
         Self { manager, preferences, settings_dir, filter: Filter::All, category: Category::All, url: String::new(), search: String::new(), message: None,
-            remove_confirmation: None, update_url_dialog: None, show_add: false, show_settings: false, last_bridge_check: Instant::now() - Duration::from_millis(500) }
+            remove_confirmation: None, update_url_dialog: None, show_add: false, show_settings: false, selected_job: None, details_job: None, last_bridge_check: Instant::now() - Duration::from_millis(500) }
     }
 
     fn save_preferences(&mut self) {
@@ -155,167 +157,187 @@ impl App {
         let completed = jobs.iter().filter(|j| j.status == Status::Completed).count();
         let speed: f64 = jobs.iter().filter(|j| j.status == Status::Downloading).map(|j| j.speed_bps.max(0.0)).sum();
 
-        let compact = ctx.screen_rect().width() < 820.0;
-        // Finder-style navigation: persistent, compact and separated from content.
-        egui::SidePanel::left("navigation").exact_width(if compact { 172.0 } else { 218.0 }).resizable(false)
-            .frame(egui::Frame::new().fill(colors.sidebar).inner_margin(egui::Margin::same(16)))
+
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::N)) { self.show_add = true; }
+        let compact = ctx.screen_rect().width() < 830.0;
+        let search = self.search.to_lowercase();
+        let visible: Vec<_> = jobs.iter().filter(|job| matches_filter(self.filter, job.status) &&
+            (self.category == Category::All || classify(&job.filename) == self.category) &&
+            (search.is_empty() || job.filename.to_lowercase().contains(&search) || job.url.to_lowercase().contains(&search))).collect();
+        if self.selected_job.as_ref().is_some_and(|id| !visible.iter().any(|job| job.id == *id)) {
+            self.selected_job = None;
+        }
+        let selected = self.selected_job.as_ref().and_then(|id| jobs.iter().find(|job| job.id == *id));
+        let pause_enabled = selected.is_some_and(|j| matches!(j.status, Status::Queued | Status::Probing | Status::Downloading));
+        let resume_enabled = selected.is_some_and(|j| matches!(j.status, Status::Paused | Status::Failed));
+        let any_active = jobs.iter().any(|j| matches!(j.status, Status::Queued | Status::Probing | Status::Downloading));
+        let any_paused = jobs.iter().any(|j| matches!(j.status, Status::Paused | Status::Failed));
+
+        // Narrow desktop toolbar similar to a native file manager. All frequent commands are one click away.
+        egui::TopBottomPanel::top("toolbar")
+            .frame(egui::Frame::new().fill(colors.panel).inner_margin(egui::Margin::symmetric(10, 6)))
             .show(ctx, |ui| {
-                ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    brand_mark(ui, 38.0);
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new("NCCFetch").size(20.0).strong().color(colors.text));
-                        ui.label(RichText::new("NCC Labs").size(11.0).color(colors.muted));
+                    let width = ((ui.available_width() - 7.0 * 5.0) / 8.0).clamp(62.0, 88.0);
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if tool_button(ui,&colors,width,"plus",tr(locale,"Thêm URL","Add URL"),true,true) { self.show_add = true; }
+                    if tool_button(ui,&colors,width,"play",tr(locale,"Tiếp tục","Resume"),resume_enabled,false) {
+                        if let Some(j)=selected { self.handle_action(ctx,Action::Resume,j); }
+                    }
+                    if tool_button(ui,&colors,width,"pause",tr(locale,"Tạm dừng","Pause"),pause_enabled,false) {
+                        if let Some(j)=selected { self.handle_action(ctx,Action::Pause,j); }
+                    }
+                    if tool_button(ui,&colors,width,"stop",tr(locale,"Dừng tất cả","Pause all"),any_active,false) { self.batch_action(&jobs,true); }
+                    if tool_button(ui,&colors,width,"playall",tr(locale,"Tải tiếp hết","Resume all"),any_paused,false) { self.batch_action(&jobs,false); }
+                    if tool_button(ui,&colors,width,"trash",tr(locale,"Xóa","Remove"),selected.is_some(),false) {
+                        if let Some(j)=selected { self.handle_action(ctx,Action::Remove,j); }
+                    }
+                    if tool_button(ui,&colors,width,"folder",tr(locale,"Thư mục","Folder"),true,false) {
+                        if let Some(j)=selected { self.handle_action(ctx,Action::Reveal,j); }
+                        else if let Err(e)=reveal(&self.preferences.folder) { self.message=Some((e,true)); }
+                    }
+                    if tool_button(ui,&colors,width,"settings",tr(locale,"Cài đặt","Settings"),true,false) { self.show_settings=true; }
+                });
+            });
+        egui::TopBottomPanel::bottom("statusbar")
+            .frame(egui::Frame::new().fill(colors.panel).inner_margin(egui::Margin::symmetric(10, 5)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("●").size(9.0).color(if active > 0 { colors.blue } else { colors.green }));
+                    ui.label(RichText::new(format!("{}: {}  ·  {}: {}",tr(locale,"Tệp","Files"),jobs.len(),tr(locale,"Xong","Done"),completed)).size(11.5).color(colors.muted));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(format!("↓ {}/s", format_bytes(speed as u64))).size(12.0).strong().color(colors.blue));
+                        ui.label(RichText::new(format!("{} {}", active, tr(locale,"đang tải","active"))).size(11.5).color(colors.muted));
                     });
                 });
-                ui.add_space(24.0);
-                let nav_height = (ui.available_height() - 100.0).max(60.0);
-                egui::ScrollArea::vertical().id_salt("nav_scroll").max_height(nav_height).auto_shrink([false, true]).show(ui, |ui| {
-                ui.label(RichText::new(tr(locale, "THƯ VIỆN", "LIBRARY")).size(11.0).strong().color(colors.muted));
-                ui.add_space(8.0);
-                for (filter, glyph) in [(Filter::All, "tray"), (Filter::Active, "down"),
-                    (Filter::Paused, "pause"), (Filter::Completed, "check"), (Filter::Failed, "alert")] {
-                    let count = jobs.iter().filter(|j| matches_filter(filter, j.status)).count();
-                    if nav_row(ui, &colors, glyph, filter_name(locale, filter), Some(count), self.filter == filter) {
-                        self.filter = filter; self.category = Category::All;
+            });
+        egui::SidePanel::left("navigation").exact_width(if compact { 146.0 } else { 158.0 }).resizable(false)
+            .frame(egui::Frame::new().fill(colors.sidebar).inner_margin(egui::Margin::same(8)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| { brand_mark(ui,25.0); ui.label(RichText::new("NCCFetch").size(14.0).strong()); });
+                ui.add_space(9.0);
+                egui::ScrollArea::vertical().id_salt("nav_scroll").auto_shrink([false,false]).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y=1.0;
+                    ui.label(RichText::new(tr(locale,"THƯ VIỆN","LIBRARY")).size(10.0).strong().color(colors.muted));
+                    ui.add_space(3.0);
+                    for (filter,glyph) in [(Filter::All,"tray"),(Filter::Active,"down"),(Filter::Paused,"pause"),(Filter::Completed,"check"),(Filter::Failed,"alert")] {
+                        let count=jobs.iter().filter(|j| matches_filter(filter,j.status)).count();
+                        if nav_row(ui,&colors,glyph,filter_name(locale,filter),Some(count),self.filter==filter && self.category==Category::All) {
+                            self.filter=filter; self.category=Category::All; self.selected_job=None;
+                        }
                     }
-                }
-                ui.add_space(24.0);
-                ui.label(RichText::new(tr(locale, "LOẠI TỆP", "FILE TYPES")).size(11.0).strong().color(colors.muted));
-                ui.add_space(8.0);
-                for (category, glyph) in [(Category::Documents, "file"), (Category::Video, "video"),
-                    (Category::Audio, "audio"), (Category::Archives, "archive"), (Category::Images, "image"),
-                    (Category::Software, "app"), (Category::Other, "other")] {
-                    let count = jobs.iter().filter(|j| classify(&j.filename) == category).count();
-                    if nav_row(ui, &colors, glyph, category_name(locale, category), Some(count), self.category == category) {
-                        self.category = if self.category == category { Category::All } else { category };
-                        self.filter = Filter::All;
-                    }
-                }
-                });
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new("NCCFetch 0.2 · Windows").size(10.0).color(colors.muted));
-                    ui.add_space(6.0);
-                    if nav_row(ui, &colors, "settings", tr(locale, "Cài đặt", "Settings"), None, self.show_settings) {
-                        self.show_settings = true;
-                    }
-                    if nav_row(ui, &colors, "folder", tr(locale, "Mở thư mục", "Open folder"), None, false) {
-                        if let Err(e) = reveal(&self.preferences.folder) {
-                            self.message = Some((format!("{}: {e}", tr(locale, "Không thể mở thư mục", "Could not open folder")), true));
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(tr(locale,"LOẠI TỆP","FILE TYPES")).size(10.0).strong().color(colors.muted));
+                    ui.add_space(3.0);
+                    for (category,glyph) in [(Category::Archives,"archive"),(Category::Documents,"file"),(Category::Audio,"audio"),(Category::Software,"app"),(Category::Video,"video"),(Category::Images,"image"),(Category::Other,"other")] {
+                        let count=jobs.iter().filter(|j| classify(&j.filename)==category).count();
+                        if nav_row(ui,&colors,glyph,category_name(locale,category),Some(count),self.category==category) {
+                            self.category=category;self.filter=Filter::All; self.selected_job=None;
                         }
                     }
                 });
             });
-
-        egui::TopBottomPanel::bottom("statusbar")
-            .frame(egui::Frame::new().fill(colors.panel).stroke(Stroke::new(1.0, colors.border)).inner_margin(egui::Margin::symmetric(18, 8)))
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("●").size(10.0).color(if active > 0 { colors.blue } else { colors.green }));
-                    ui.label(RichText::new(if active > 0 { tr(locale, "Đang hoạt động", "Active") } else { tr(locale, "Sẵn sàng", "Ready") }).size(12.0).color(colors.muted));
-                    ui.separator();
-                    ui.label(RichText::new(format!("{} {}", jobs.len(), tr(locale, "tác vụ", "items"))).size(12.0).color(colors.muted));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(format!("↓ {}/s", format_bytes(speed as u64))).size(12.0).strong().color(colors.blue));
-                    });
-                });
-            });
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(colors.background).inner_margin(egui::Margin::same(if compact { 16 } else { 28 }))).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(colors.background).inner_margin(egui::Margin::same(8))).show(ctx, |ui| {
+            let section=if self.category==Category::All{filter_name(locale,self.filter)}else{category_name(locale,self.category)};
             ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(tr(locale, "Tệp tải xuống", "Downloads")).size(28.0).strong().color(colors.text));
-                    ui.label(RichText::new(tr(locale, "Quản lý mọi lượt tải trong một nơi.", "All your transfers, in one place.")).size(13.0).color(colors.muted));
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if primary(ui, &colors, tr(locale, "+  Tải mới", "+  New download")) { self.show_add = true; }
+                ui.label(RichText::new(section).size(14.0).strong().color(colors.text));
+                ui.label(RichText::new(format!("({})",visible.len())).size(11.0).color(colors.muted));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                    ui.add_sized([136.0,26.0],egui::TextEdit::singleline(&mut self.search).hint_text(tr(locale,"Tìm tệp…","Search files…")));
                 });
             });
-            ui.add_space(24.0);
-            ui.columns(3, |cols| {
-                metric(&mut cols[0], &colors, tr(locale, "Tốc độ tải", "Download speed"), &format!("{}/s", format_bytes(speed as u64)), colors.blue, "down");
-                metric(&mut cols[1], &colors, tr(locale, "Đang hoạt động", "Active transfers"), &active.to_string(), colors.text, "tray");
-                metric(&mut cols[2], &colors, tr(locale, "Hoàn tất", "Completed"), &completed.to_string(), colors.green, "check");
-            });
-            ui.add_space(22.0);
-            if let Some((text, error)) = self.message.clone() {
-                egui::Frame::new().fill(if error { colors.red.gamma_multiply(0.10) } else { colors.selected })
-                    .corner_radius(8.0).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(text).color(if error { colors.red } else { colors.text }).size(13.0));
-                        if ui.small_button("×").clicked() { self.message = None; }
-                    });
-                });
-                ui.add_space(12.0);
-            }
-            let section = if self.category == Category::All { filter_name(locale, self.filter) } else { category_name(locale, self.category) };
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(section).size(18.0).strong().color(colors.text));
-                if self.category != Category::All && ui.small_button("×").clicked() { self.category = Category::All; }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add_sized([if compact { 130.0 } else { 184.0 }, 31.0], egui::TextEdit::singleline(&mut self.search)
-                        .hint_text(tr(locale, "Tìm kiếm…", "Search…")));
-                });
-            });
-            ui.add_space(10.0);
-            ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled(jobs.iter().any(|j| matches!(j.status, Status::Queued | Status::Probing | Status::Downloading)), egui::Button::new(tr(locale, "Tạm dừng tất cả", "Pause all"))).clicked() { self.batch_action(&jobs, true); }
-                if ui.add_enabled(jobs.iter().any(|j| matches!(j.status, Status::Paused | Status::Failed)), egui::Button::new(tr(locale, "Tiếp tục tất cả", "Resume all"))).clicked() { self.batch_action(&jobs, false); }
-            });
-            ui.add_space(14.0);
-            let search = self.search.to_lowercase();
-            let visible: Vec<_> = jobs.iter().filter(|job| matches_filter(self.filter, job.status) &&
-                (self.category == Category::All || classify(&job.filename) == self.category) &&
-                (search.is_empty() || job.filename.to_lowercase().contains(&search) || job.url.to_lowercase().contains(&search))).collect();
-            if visible.is_empty() {
-                card(&colors).show(ui, |ui| {
-                    let h = (ui.available_height() - 30.0).max(165.0);
-                    ui.set_min_size(egui::vec2((ui.available_width()).max(20.0), h));
-                    ui.vertical_centered(|ui| {
-                        ui.add_space((h - 188.0).max(12.0) / 2.0);
-                        let (r, _) = ui.allocate_exact_size(egui::vec2(64.0, 64.0), egui::Sense::hover());
-                        ui.painter().rect_filled(r, 20.0, colors.selected);
-                        draw_glyph(ui.painter(), r.center(), "down", colors.blue, 23.0);
-                        ui.add_space(15.0);
-                        ui.label(RichText::new(if jobs.is_empty() { tr(locale, "Chưa có lượt tải nào", "No downloads yet") } else { tr(locale, "Không tìm thấy kết quả", "No matching downloads") }).size(18.0).strong().color(colors.text));
-                        ui.label(RichText::new(if jobs.is_empty() { tr(locale, "Dán liên kết để bắt đầu tải tệp đầu tiên.", "Paste a link to start your first download.") } else { tr(locale, "Thử bộ lọc hoặc từ khóa khác.", "Try a different filter or search term.") }).size(13.0).color(colors.muted));
-                        ui.add_space(14.0);
-                        if primary(ui, &colors, tr(locale, "+  Thêm liên kết", "+  Add a link")) { self.show_add = true; }
-                    });
-                });
-            } else {
-                egui::ScrollArea::vertical().id_salt("main_scroll").auto_shrink([false, false]).show(ui, |ui| {
-                    for job in visible {
-                        ui.push_id(&job.id, |ui| {
-                            if let Some(action) = job_card(ui, &colors, locale, job) { self.handle_action(ctx, action, job); }
-                        });
-                        ui.add_space(8.0);
-                    }
+            if let Some((message,error))=self.message.clone(){
+                ui.horizontal_wrapped(|ui|{
+                    ui.label(RichText::new(message).size(11.0).color(if error{colors.red}else{colors.green}));
+                    if ui.small_button("×").clicked(){self.message=None;}
                 });
             }
+            ui.add_space(6.0);
+            egui::Frame::new().fill(colors.panel).stroke(Stroke::new(1.0,colors.border)).corner_radius(9.0)
+                .inner_margin(egui::Margin::same(3)).show(ui,|ui|{
+                let width=(ui.available_width()-9.0).max(310.0);
+                let (head,_)=ui.allocate_exact_size(egui::vec2(width,28.0),egui::Sense::hover());
+                paint_table_header(ui.painter(),head,&colors,locale);
+                ui.spacing_mut().item_spacing.y=0.0;
+                if visible.is_empty() {
+                    // A quiet empty list, with a small inline action rather than a dashboard-sized placeholder.
+                    let room=(ui.available_height()-4.0).max(60.0);
+                    ui.set_min_height(room);
+                    ui.vertical_centered(|ui|{
+                        ui.add_space((room*0.30).min(54.0));
+                        let (r,_)=ui.allocate_exact_size(egui::vec2(34.0,34.0),egui::Sense::hover());
+                        ui.painter().rect_filled(r,11.0,colors.selected);
+                        draw_glyph(ui.painter(),r.center(),"down",colors.blue,18.0);
+                        ui.add_space(5.0);
+                        ui.label(RichText::new(if jobs.is_empty(){tr(locale,"Chưa có tệp tải","No downloads yet")}else{tr(locale,"Không có kết quả","No matching files")}).size(13.0).strong());
+                        ui.label(RichText::new(if jobs.is_empty(){tr(locale,"Chọn Thêm URL để bắt đầu.","Select Add URL to get started.")}else{tr(locale,"Thử bộ lọc khác.","Try a different filter.")}).size(11.0).color(colors.muted));
+                    });
+                } else {
+                    egui::ScrollArea::vertical().id_salt("download_table").auto_shrink([false,false]).show_rows(ui,28.0,visible.len(),|ui,range|{
+                        for index in range{
+                            let job=visible[index];
+                            ui.push_id(&job.id,|ui|{
+                                let (r,response)=ui.allocate_exact_size(egui::vec2(width,28.0),egui::Sense::click());
+                                let is_selected=self.selected_job.as_deref()==Some(job.id.as_str());
+                                let hover=motion_factor(ui,response.id.with("row_hover"),response.hovered());
+                                let select=motion_factor(ui,response.id.with("row_selected"),is_selected);
+                                let base=if index%2==0{colors.panel}else{mix_color(colors.panel,colors.background,0.57)};
+                                let fill=mix_color(mix_color(base,colors.hover,hover*0.8),colors.selected,select);
+                                paint_table_row(ui,r,&colors,locale,job,fill);
+                                if response.clicked() {self.selected_job=Some(job.id.clone());}
+                                if response.double_clicked() {self.selected_job=Some(job.id.clone());self.details_job=Some(job.id.clone());}
+                                response.context_menu(|ui|{
+                                    self.selected_job=Some(job.id.clone());
+                                    if ui.button(tr(locale,"Chi tiết","Details")).clicked(){self.details_job=Some(job.id.clone());ui.close_menu();}
+                                    if matches!(job.status,Status::Queued|Status::Probing|Status::Downloading) && ui.button(tr(locale,"Tạm dừng","Pause")).clicked(){self.handle_action(ctx,Action::Pause,job);ui.close_menu();}
+                                    if matches!(job.status,Status::Paused|Status::Failed){
+                                        if ui.button(tr(locale,"Tiếp tục","Resume")).clicked(){self.handle_action(ctx,Action::Resume,job);ui.close_menu();}
+                                        if ui.button(tr(locale,"Đổi liên kết","Update link")).clicked(){self.handle_action(ctx,Action::UpdateUrl,job);ui.close_menu();}
+                                    }
+                                    if ui.button(tr(locale,"Mở thư mục","Show in folder")).clicked(){self.handle_action(ctx,Action::Reveal,job);ui.close_menu();}
+                                    if ui.button(tr(locale,"Sao chép URL","Copy URL")).clicked(){self.handle_action(ctx,Action::Copy,job);ui.close_menu();}
+                                    if ui.button(RichText::new(tr(locale,"Xóa tác vụ","Remove download")).color(colors.red)).clicked(){self.handle_action(ctx,Action::Remove,job);ui.close_menu();}
+                                });
+                                // Only the filename is used as a tooltip; do not expose signed URLs.
+                                response.on_hover_text(&job.filename);
+                            });
+                        }
+                    });
+                }
+            });
         });
-
+        if let Some(id)=self.details_job.clone() {
+            if let Some(job)=jobs.iter().find(|j|j.id==id) {
+                let mut open=true;
+                egui::Window::new(tr(locale,"Chi tiết tải xuống","Download details")).open(&mut open).collapsible(false).resizable(false)
+                    .default_width(350.0).anchor(egui::Align2::CENTER_CENTER,[0.0,0.0]).show(ctx,|ui|{
+                        ui.set_max_width(360.0);
+                        if let Some(action)=job_card(ui,&colors,locale,job){self.handle_action(ctx,action,job);}
+                    });
+                if !open {self.details_job=None;}
+            } else {self.details_job=None;}
+        }
         if self.show_add {
             let mut open = true;
             egui::Window::new(tr(locale, "Thêm tải xuống", "New download"))
-                .open(&mut open).collapsible(false).resizable(false).default_width(460.0)
+                .open(&mut open).collapsible(false).resizable(false).default_width(365.0)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
                     ui.label(RichText::new(tr(locale, "Liên kết HTTP hoặc HTTPS", "HTTP or HTTPS links")).strong().size(14.0));
                     ui.label(RichText::new(tr(locale, "Một URL mỗi dòng nếu muốn tải nhiều tệp.", "One URL per line for batch downloads.")).size(12.0).color(colors.muted));
                     ui.add_space(8.0);
-                    ui.add(egui::TextEdit::multiline(&mut self.url).desired_rows(4).desired_width(440.0).hint_text("https://…"));
+                    ui.add(egui::TextEdit::multiline(&mut self.url).desired_rows(3).desired_width(340.0).hint_text("https://…"));
                     ui.add_space(12.0);
                     ui.label(RichText::new(tr(locale, "Lưu vào", "Save to")).strong().size(12.0));
                     ui.horizontal(|ui| {
                         let folder_text = self.preferences.folder.display().to_string();
-                        ui.add_sized([280.0, 26.0], egui::Label::new(RichText::new(&folder_text).size(12.0).color(colors.muted)).truncate()).on_hover_text(folder_text);
+                        ui.add_sized([218.0, 26.0], egui::Label::new(RichText::new(&folder_text).size(12.0).color(colors.muted)).truncate()).on_hover_text(folder_text);
                         if ui.button(tr(locale, "Thay đổi…", "Change…")).clicked() {
                             if let Some(path) = rfd::FileDialog::new().set_directory(&self.preferences.folder).pick_folder() {
                                 self.preferences.folder = path; self.save_preferences();
                             }
                         }
                     });
-                    ui.add_space(18.0);
+                    ui.add_space(10.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if primary(ui, &colors, tr(locale, "Bắt đầu tải", "Start download")) {
                             self.add_download(); if self.url.is_empty() { self.show_add = false; }
@@ -516,6 +538,11 @@ fn draw_glyph(p: &egui::Painter, c: egui::Pos2, glyph: &str, color: Color32, siz
     let line = |a: (f32, f32), b: (f32, f32)| { p.line_segment([at(a.0,a.1), at(b.0,b.1)], stroke); };
     let outline = |w: f32, h: f32| { p.rect_stroke(egui::Rect::from_center_size(c, egui::vec2(w * size, h * size)), 2.0, stroke, egui::StrokeKind::Inside); };
     match glyph {
+        "plus" => { line((-0.35,0.0),(0.35,0.0)); line((0.0,-0.35),(0.0,0.35)); }
+        "play" => { line((-0.24,-0.35),(-0.24,0.35)); line((-0.24,0.35),(0.35,0.0)); line((0.35,0.0),(-0.24,-0.35)); }
+        "stop" => { outline(0.62,0.62); }
+        "playall" => { line((-0.37,-0.31),(-0.37,0.31)); line((-0.37,0.31),(0.11,0.0)); line((0.11,0.0),(-0.37,-0.31)); line((0.10,-0.31),(0.48,0.0)); line((0.48,0.0),(0.10,0.31)); }
+        "trash" => { line((-0.4,-0.25),(0.4,-0.25)); line((-0.15,-0.35),(0.15,-0.35)); line((-0.30,-0.13),(-0.25,0.38)); line((-0.25,0.38),(0.25,0.38)); line((0.25,0.38),(0.30,-0.13)); line((-0.1,-0.06),(-0.1,0.22)); line((0.1,-0.06),(0.1,0.22)); }
         "down" => { line((0.0,-0.42),(0.0,0.15)); line((-0.27,-0.08),(0.0,0.19)); line((0.0,0.19),(0.27,-0.08)); line((-0.4,0.32),(0.4,0.32)); }
         "check" => { p.circle_stroke(c, size * 0.43, stroke); line((-0.21,0.0),(-0.05,0.17)); line((-0.05,0.17),(0.25,-0.17)); }
         "pause" => { line((-0.15,-0.31),(-0.15,0.31)); line((0.15,-0.31),(0.15,0.31)); }
@@ -549,7 +576,7 @@ fn motion_factor(ui: &egui::Ui, id: egui::Id, target: bool) -> f32 {
     else { ease_out(ui.ctx().animate_bool_with_time(id, target, duration)) }
 }
 fn nav_row(ui: &mut egui::Ui, colors: &Palette, glyph: &str, label: &str, count: Option<usize>, selected: bool) -> bool {
-    let (r,response) = ui.allocate_exact_size(egui::vec2(ui.available_width(),30.0),egui::Sense::click());
+    let (r,response) = ui.allocate_exact_size(egui::vec2(ui.available_width(),23.0),egui::Sense::click());
     let hover = motion_factor(ui, response.id.with("hover"), response.hovered());
     let active = motion_factor(ui, response.id.with("active"), selected);
     let pressed = motion_factor(ui, response.id.with("press"), response.is_pointer_button_down_on());
@@ -563,9 +590,9 @@ fn nav_row(ui: &mut egui::Ui, colors: &Palette, glyph: &str, label: &str, count:
         ui.painter().rect_filled(marker,1.5,colors.blue);
     }
     let accent=mix_color(colors.muted, colors.blue, active.max(hover*0.30));
-    draw_glyph(ui.painter(),egui::pos2(r.left()+16.0,r.center().y-0.8*hover),glyph,accent,15.5+1.5*hover-1.2*pressed);
+    draw_glyph(ui.painter(),egui::pos2(r.left()+13.0,r.center().y-0.8*hover),glyph,accent,13.5+1.3*hover-1.0*pressed);
     let text_color=mix_color(colors.text, colors.blue,active);
-    ui.painter().text(egui::pos2(r.left()+32.0,r.center().y),egui::Align2::LEFT_CENTER,label,egui::FontId::proportional(13.0),text_color);
+    clipped_label(ui.painter(),egui::Rect::from_min_max(r.min+egui::vec2(23.0,0.0),r.max-egui::vec2(if count.unwrap_or(0)>0 { 25.0 } else { 3.0 },0.0)),label,text_color,12.0);
     if let Some(count)=count {
         if count>0 { ui.painter().text(egui::pos2(r.right()-10.0,r.center().y),egui::Align2::RIGHT_CENTER,count.to_string(),egui::FontId::proportional(11.0),accent); }
     }
@@ -579,19 +606,79 @@ fn card(colors: &Palette) -> egui::Frame {
     egui::Frame::new().fill(colors.panel).stroke(Stroke::new(1.0_f32, colors.border))
         .corner_radius(14.0).inner_margin(egui::Margin::same(16))
 }
-fn metric(ui: &mut egui::Ui, colors: &Palette, name: &str, value: &str, accent: Color32, glyph: &str) {
-    let width = ui.available_width();
-    card(colors).show(ui, |ui| {
-        ui.set_min_width((width - 34.0).max(32.0));
-        ui.horizontal(|ui| {
-            let (r,_) = ui.allocate_exact_size(egui::vec2(27.0,27.0),egui::Sense::hover());
-            ui.painter().rect_filled(r,8.0,colors.selected);
-            draw_glyph(ui.painter(),r.center(),glyph,colors.blue,15.0);
-            ui.add(egui::Label::new(RichText::new(name).size(12.0).color(colors.muted)).truncate());
-        });
-        ui.add_space(8.0);
-        ui.add(egui::Label::new(RichText::new(value).size(if width < 160.0 { 17.0 } else { 24.0 }).strong().color(accent)).truncate());
-    });
+
+fn tool_button(ui:&mut egui::Ui,colors:&Palette,width:f32,glyph:&str,label:&str,enabled:bool,accent:bool)->bool{
+    let (r,response)=ui.allocate_exact_size(egui::vec2(width,46.0),if enabled{egui::Sense::click()}else{egui::Sense::hover()});
+    let hover=motion_factor(ui,response.id.with("tool_hover"),enabled && response.hovered());
+    let press=motion_factor(ui,response.id.with("tool_press"),enabled && response.is_pointer_button_down_on());
+    let color=if !enabled{mix_color(colors.muted,colors.panel,0.47)}else if accent{colors.blue}else{mix_color(colors.text,colors.blue,hover)};
+    if enabled&&(hover>0.001||accent){
+        let background=if accent{mix_color(colors.selected,colors.hover,hover*0.30)}else{mix_color(colors.panel,colors.hover,hover)};
+        ui.painter().rect_filled(r.shrink(1.4*press),9.0,background);
+    }
+    draw_glyph(ui.painter(),egui::pos2(r.center().x,r.top()+16.0-0.8*hover),glyph,color,20.0+1.2*hover-1.3*press);
+    ui.painter().text(egui::pos2(r.center().x,r.top()+35.0),egui::Align2::CENTER_CENTER,label,egui::FontId::proportional(11.1),color);
+    if enabled{response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(label).clicked()}else{false}
+}
+fn table_cells(rect:egui::Rect)->[egui::Rect;5]{
+    let fractions=[0.34,0.15,0.20,0.14,0.17];
+    let mut left=rect.left();
+    std::array::from_fn(|i|{
+        let right=if i==4{rect.right()}else{left+rect.width()*fractions[i]};
+        let cell=egui::Rect::from_min_max(egui::pos2(left,rect.top()),egui::pos2(right,rect.bottom()));
+        left=right;cell
+    })
+}
+fn clipped_label(p:&egui::Painter,rect:egui::Rect,label:&str,color:Color32,size:f32){
+    let width=(rect.width()-6.0).max(0.0);
+    if width<8.0{return;}
+    let font=egui::FontId::proportional(size);
+    let mut value=label.to_owned();
+    if p.layout_no_wrap(value.clone(),font.clone(),color).size().x>width{
+        let chars:Vec<char>=label.chars().collect();
+        let(mut lo,mut hi)=(0,chars.len());
+        while lo<hi{
+            let mid=(lo+hi+1)/2;
+            let test=format!("{}…",chars.iter().take(mid).collect::<String>());
+            if p.layout_no_wrap(test,font.clone(),color).size().x<=width{lo=mid;}else{hi=mid-1;}
+        }
+        value=format!("{}…",chars.iter().take(lo).collect::<String>());
+    }
+    p.with_clip_rect(rect).text(egui::pos2(rect.left()+3.0,rect.center().y),egui::Align2::LEFT_CENTER,value,font,color);
+}
+fn paint_table_header(p:&egui::Painter,r:egui::Rect,c:&Palette,locale:Locale){
+    p.rect_filled(r,5.0,c.sidebar);
+    for (cell,title) in table_cells(r).into_iter().zip([tr(locale,"Tên tệp","File name"),tr(locale,"Dung lượng","Size"),tr(locale,"Trạng thái","Status"),tr(locale,"Còn lại","Time left"),tr(locale,"Tốc độ","Speed")]) {
+        clipped_label(p,cell.shrink2(egui::vec2(3.0,0.0)),title,c.muted,11.2);
+    }
+}
+fn paint_table_row(ui:&egui::Ui,r:egui::Rect,c:&Palette,locale:Locale,job:&DownloadSnapshot,fill:Color32){
+    let p=ui.painter();
+    p.rect_filled(r,4.0,fill);
+    let cells=table_cells(r);
+    let category=classify(&job.filename);
+    let glyph=match category{Category::Video=>"video",Category::Audio=>"audio",Category::Archives=>"archive",Category::Images=>"image",Category::Software=>"app",_=>"file"};
+    draw_glyph(p,egui::pos2(cells[0].left()+12.0,r.center().y),glyph,c.blue,14.0);
+    let file_cell=egui::Rect::from_min_max(cells[0].min+egui::vec2(22.0,0.0),cells[0].max);
+    clipped_label(p,file_cell,if job.filename.is_empty(){tr(locale,"Đang nhận tệp","Resolving file")}else{&job.filename},c.text,12.0);
+    let amount=job.total.map(format_bytes).unwrap_or_else(||if job.downloaded>0{format_bytes(job.downloaded)}else{"—".into()});
+    clipped_label(p,cells[1],&amount,c.text,11.8);
+    let badge=match job.status{Status::Completed=>c.green,Status::Failed=>c.red,Status::Downloading|Status::Probing=>c.blue,_=>c.muted};
+    let percent=job.total.filter(|n|*n>0).map(|n|(job.downloaded as f64/n as f64).clamp(0.0,1.0) as f32);
+    let status=if job.status==Status::Downloading{percent.map(|v|format!("{:.0}%",v*100.0)).unwrap_or_else(||status_name(locale,job.status).to_string())}else{status_name(locale,job.status).to_string()};
+    p.circle_filled(egui::pos2(cells[2].left()+6.0,r.center().y-1.0),2.5,badge);
+    let status_rect=egui::Rect::from_min_max(cells[2].min+egui::vec2(11.0,0.0),cells[2].max);
+    clipped_label(p,status_rect,&status,badge,11.7);
+    if let Some(f)=percent.filter(|_|job.status==Status::Downloading){
+        let display=if ui.style().animation_time>0.0{ui.ctx().animate_value_with_time(ui.id().with("row_progress"),f,0.20).clamp(0.0,1.0)}else{f};
+        let bar=egui::Rect::from_min_max(egui::pos2(cells[2].left()+12.0,r.bottom()-4.5),egui::pos2(cells[2].right()-8.0,r.bottom()-2.0));
+        p.rect_filled(bar,1.4,c.border);
+        p.rect_filled(egui::Rect::from_min_size(bar.min,egui::vec2(bar.width()*display,bar.height())),1.4,c.blue);
+    }
+    let eta=if job.status==Status::Downloading&&job.speed_bps>0.0 {job.total.map(|n|format_eta((n.saturating_sub(job.downloaded) as f64/job.speed_bps) as u64)).unwrap_or_else(||"—".into())}else{"—".into()};
+    clipped_label(p,cells[3],&eta,c.muted,11.8);
+    let rate=if job.status==Status::Downloading{format!("{}/s",format_bytes(job.speed_bps.max(0.0) as u64))}else{"—".into()};
+    clipped_label(p,cells[4],&rate,if job.status==Status::Downloading{c.blue}else{c.muted},11.6);
 }
 fn job_card(ui: &mut egui::Ui, colors: &Palette, locale: Locale, job: &DownloadSnapshot) -> Option<Action> {
     let mut action = None;
@@ -741,6 +828,25 @@ mod ui_tests {
     }
 
     #[test]
+    fn compact_table_renders_mixed_states() {
+        let ctx=egui::Context::default();
+        let colors=Palette::new(false);
+        let rect=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(500.0,28.0));
+        let cells=table_cells(rect);
+        assert_eq!(cells[0].left(),rect.left());assert_eq!(cells[4].right(),rect.right());
+        for pair in cells.windows(2) {assert_eq!(pair[0].right(),pair[1].left());}
+        let out=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(700.0,390.0))),..Default::default()},|ctx|{
+            egui::CentralPanel::default().show(ctx,|ui|{
+                let (r,_)=ui.allocate_exact_size(egui::vec2(500.0,28.0),egui::Sense::hover());paint_table_header(ui.painter(),r,&colors,Locale::Vi);
+                for (i,status) in [Status::Queued,Status::Downloading,Status::Paused,Status::Completed,Status::Failed].into_iter().enumerate(){
+                    let j=DownloadSnapshot{id:i.to_string(),url:"https://example.invalid/file.zip".into(),filename:"Một tệp rất dài — benchmark_example_archive.zip".into(),destination:PathBuf::from("file.zip"),status,downloaded:500_000,total:Some(1_000_000),speed_bps:32_000.0,error:None,segments:4};
+                    ui.push_id(i,|ui|{let (r,_)=ui.allocate_exact_size(egui::vec2(500.0,28.0),egui::Sense::hover());paint_table_row(ui,r,&colors,Locale::Vi,&j,colors.panel);});
+                }
+            });
+        });assert!(!out.shapes.is_empty());
+    }
+
+    #[test]
     fn dashboard_renders_in_both_locales_and_themes_at_supported_sizes() {
         let dir = tempfile::tempdir().unwrap();
         let manager = DownloadManager::new(dir.path().to_path_buf()).unwrap();
@@ -752,9 +858,9 @@ mod ui_tests {
             },
             settings_dir: dir.path().to_path_buf(), filter: Filter::All, category: Category::All,
             url: String::new(), search: String::new(), message: None, remove_confirmation: None,
-            update_url_dialog: None, show_add: false, show_settings: false, last_bridge_check: Instant::now(),
+            update_url_dialog: None, show_add: false, show_settings: false, selected_job: None, details_job: None, last_bridge_check: Instant::now(),
         };
-        for (locale, dark, width, height) in [(Locale::Vi, false, 1100.0, 700.0), (Locale::En, true, 760.0, 520.0)] {
+        for (locale, dark, width, height) in [(Locale::Vi, false, 810.0, 430.0), (Locale::En, true, 700.0, 390.0)] {
             app.preferences.locale = locale; app.preferences.dark = dark; apply_theme(&ctx, dark, app.preferences.motion);
             for dialog in 0..3 {
                 app.show_add = dialog == 1; app.show_settings = dialog == 2;

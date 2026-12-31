@@ -32,10 +32,11 @@ fn start() -> Result<()> {
         .unwrap_or_else(||base.home_dir().join("Downloads"));
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1100.0, 700.0])
-            .with_min_inner_size([760.0, 520.0])
+            .with_inner_size([810.0, 430.0])
+            .with_min_inner_size([700.0, 390.0])
             .with_icon(eframe::egui::IconData { rgba: include_bytes!("../assets/nccfetch.rgba").to_vec(), width: 256, height: 256 })
             .with_title("NCCFetch"),
+        persist_window: false,
         ..Default::default()
     };
     let manager_for_app=manager.clone();

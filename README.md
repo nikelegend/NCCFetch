@@ -6,7 +6,7 @@ NCCFetch is an original implementation inspired by common download-manager workf
 
 ## Tính năng / Features
 
-- Rust native desktop (egui/eframe + Windows) with Vietnamese and English UI, light/dark preferences, DPI-aware layout.
+- Rust native desktop (egui/eframe + Windows) with Vietnamese and English UI, light/dark preferences, compact 810×430 default window, native-style toolbar and dense download list with per-file details.
 - Queue, batch URL entry, file-type categories, 1–16 connections per eligible file, file size/progress, transfer rate and ETA, pause/resume individually or all, aggregate speed limit, retries and expired-URL replacement for paused/failed items. Each file downloads to separate partial data in a unique directory next to its chosen destination; durable per-job metadata in LocalAppData/NCCFetch.
 - HTTP byte ranges are validated, not guessed. Parallel/resume only when the server confirms exact byte ranges and a compatible strong validator. Servers that do not support safe ranges use a single sequential transfer; after an interruption it may have to start again. A changed remote file cannot silently be mixed with old bytes.
 - Finished file is published only after segments have the expected lengths, and existing user files are not overwritten.
