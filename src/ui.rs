@@ -13,6 +13,8 @@ struct Preferences {
     connections: usize,
     #[serde(default)]
     speed_limit_kib: u64,
+    #[serde(default = "motion_default")]
+    motion: bool,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Filter { All, Active, Paused, Completed, Failed }
@@ -39,12 +41,12 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, manager: DownloadManager, default_download_dir: PathBuf, settings_dir: PathBuf) -> Self {
-        let defaults = Preferences { locale: Locale::Vi, dark: false, folder: default_download_dir, connections: 8, speed_limit_kib: 0 };
+        let defaults = Preferences { locale: Locale::Vi, dark: false, folder: default_download_dir, connections: 8, speed_limit_kib: 0, motion: true };
         let mut preferences = fs::read(settings_dir.join("settings.json")).ok()
             .and_then(|bytes| serde_json::from_slice::<Preferences>(&bytes).ok()).unwrap_or(defaults);
         preferences.connections = preferences.connections.clamp(1, 16);
         install_fonts(&cc.egui_ctx);
-        apply_theme(&cc.egui_ctx, preferences.dark);
+        apply_theme(&cc.egui_ctx, preferences.dark, preferences.motion);
         manager.set_speed_limit((preferences.speed_limit_kib > 0).then_some(preferences.speed_limit_kib));
         Self { manager, preferences, settings_dir, filter: Filter::All, category: Category::All, url: String::new(), search: String::new(), message: None,
             remove_confirmation: None, update_url_dialog: None, show_add: false, show_settings: false, last_bridge_check: Instant::now() - Duration::from_millis(500) }
@@ -345,8 +347,11 @@ impl App {
                         let before = self.preferences.dark;
                         ui.selectable_value(&mut self.preferences.dark, false, tr(locale, "Sáng", "Light"));
                         ui.selectable_value(&mut self.preferences.dark, true, tr(locale, "Tối", "Dark"));
-                        if before != self.preferences.dark { apply_theme(ctx, self.preferences.dark); self.save_preferences(); }
+                        if before != self.preferences.dark { apply_theme(ctx, self.preferences.dark, self.preferences.motion); self.save_preferences(); }
                     });
+                    if ui.checkbox(&mut self.preferences.motion, tr(locale, "Hiệu ứng chuyển động mượt", "Smooth motion")).changed() {
+                        apply_theme(ctx, self.preferences.dark, self.preferences.motion); self.save_preferences();
+                    }
                     ui.add_space(15.0); ui.separator(); ui.add_space(10.0);
                     ui.label(RichText::new(tr(locale, "Hiệu suất tải", "Transfer performance")).size(16.0).strong());
                     ui.add_space(8.0);
@@ -532,14 +537,34 @@ fn brand_mark(ui: &mut egui::Ui, size: f32) {
     ui.painter().rect_filled(r, size*0.25, Color32::from_rgb(41,100,225));
     draw_glyph(ui.painter(),r.center(),"down",Color32::WHITE,size*0.57);
 }
+fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let channel = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(channel(a.r(), b.r()), channel(a.g(), b.g()), channel(a.b(), b.b()))
+}
+fn ease_out(t: f32) -> f32 { 1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3) }
+fn motion_factor(ui: &egui::Ui, id: egui::Id, target: bool) -> f32 {
+    let duration = ui.style().animation_time;
+    if duration <= 0.0 { if target { 1.0 } else { 0.0 } }
+    else { ease_out(ui.ctx().animate_bool_with_time(id, target, duration)) }
+}
 fn nav_row(ui: &mut egui::Ui, colors: &Palette, glyph: &str, label: &str, count: Option<usize>, selected: bool) -> bool {
     let (r,response) = ui.allocate_exact_size(egui::vec2(ui.available_width(),30.0),egui::Sense::click());
-    if selected || response.hovered() {
-        ui.painter().rect_filled(r,8.0,if selected { colors.selected } else { colors.hover });
+    let hover = motion_factor(ui, response.id.with("hover"), response.hovered());
+    let active = motion_factor(ui, response.id.with("active"), selected);
+    let pressed = motion_factor(ui, response.id.with("press"), response.is_pointer_button_down_on());
+    // Keep the hit target fixed; only the visual pill and glyph move.
+    let inset = 1.8 * pressed;
+    let pill = r.shrink(inset);
+    let background = mix_color(mix_color(colors.sidebar, colors.hover, hover), colors.selected, active);
+    if hover > 0.001 || active > 0.001 { ui.painter().rect_filled(pill, 8.0 + 3.0*hover, background); }
+    if active > 0.001 {
+        let marker = egui::Rect::from_center_size(egui::pos2(r.left()+2.0,r.center().y),egui::vec2(3.0,18.0*active));
+        ui.painter().rect_filled(marker,1.5,colors.blue);
     }
-    let accent=if selected { colors.blue } else { colors.muted };
-    draw_glyph(ui.painter(),egui::pos2(r.left()+16.0,r.center().y),glyph,accent,15.5);
-    let text_color=if selected { colors.blue } else { colors.text };
+    let accent=mix_color(colors.muted, colors.blue, active.max(hover*0.30));
+    draw_glyph(ui.painter(),egui::pos2(r.left()+16.0,r.center().y-0.8*hover),glyph,accent,15.5+1.5*hover-1.2*pressed);
+    let text_color=mix_color(colors.text, colors.blue,active);
     ui.painter().text(egui::pos2(r.left()+32.0,r.center().y),egui::Align2::LEFT_CENTER,label,egui::FontId::proportional(13.0),text_color);
     if let Some(count)=count {
         if count>0 { ui.painter().text(egui::pos2(r.right()-10.0,r.center().y),egui::Align2::RIGHT_CENTER,count.to_string(),egui::FontId::proportional(11.0),accent); }
@@ -590,7 +615,10 @@ fn job_card(ui: &mut egui::Ui, colors: &Palette, locale: Locale, job: &DownloadS
         ui.add_space(8.0);
         let progress_text = if job.total.is_some() || job.status == Status::Completed { format!("{:.1}%", percent * 100.0) } else { tr(locale, "Chưa biết kích thước", "Unknown size").into() };
         ui.horizontal(|ui| { ui.label(RichText::new(progress_text).size(12.0).strong().color(badge)); });
-        ui.add(egui::ProgressBar::new(percent).fill(badge).desired_width(ui.available_width()).desired_height(6.0));
+        let smooth = if ui.style().animation_time > 0.0 && job.status == Status::Downloading {
+            ui.ctx().animate_value_with_time(ui.id().with("progress"), percent, 0.20).clamp(0.0, 1.0)
+        } else { percent };
+        ui.add(egui::ProgressBar::new(smooth).fill(badge).desired_width(ui.available_width()).desired_height(6.0));
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             let amount = match job.total { Some(total) => format!("{} / {}", format_bytes(job.downloaded), format_bytes(total)), None => format_bytes(job.downloaded) };
@@ -665,7 +693,8 @@ fn install_fonts(ctx: &egui::Context) {
     }
     ctx.set_fonts(fonts);
 }
-fn apply_theme(ctx: &egui::Context, dark: bool) {
+fn motion_default() -> bool { true }
+fn apply_theme(ctx: &egui::Context, dark: bool, motion: bool) {
     let colors = Palette::new(dark);
     let mut style = (*ctx.style()).clone();
     style.visuals = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
@@ -689,7 +718,7 @@ fn apply_theme(ctx: &egui::Context, dark: bool) {
     style.spacing.interact_size.y = 30.0;
     style.spacing.item_spacing = egui::vec2(7.0, 5.0);
     style.spacing.button_padding = egui::vec2(10.0, 6.0);
-    style.animation_time = 0.16;
+    style.animation_time = if motion { 0.18 } else { 0.0 };
     ctx.set_style(style);
 }
 
@@ -704,6 +733,14 @@ mod ui_tests {
     }
 
     #[test]
+    fn motion_curve_is_monotonic_and_bounded() {
+        assert_eq!(ease_out(0.0), 0.0);
+        assert_eq!(ease_out(1.0), 1.0);
+        let mut last = 0.0;
+        for i in 0..=100 { let value = ease_out(i as f32 / 100.0); assert!(value >= last && value <= 1.0); last = value; }
+    }
+
+    #[test]
     fn dashboard_renders_in_both_locales_and_themes_at_supported_sizes() {
         let dir = tempfile::tempdir().unwrap();
         let manager = DownloadManager::new(dir.path().to_path_buf()).unwrap();
@@ -711,14 +748,14 @@ mod ui_tests {
         install_fonts(&ctx);
         let mut app = App {
             manager, preferences: Preferences {
-                locale: Locale::Vi, dark: false, folder: dir.path().to_path_buf(), connections: 8, speed_limit_kib: 0,
+                locale: Locale::Vi, dark: false, folder: dir.path().to_path_buf(), connections: 8, speed_limit_kib: 0, motion: true,
             },
             settings_dir: dir.path().to_path_buf(), filter: Filter::All, category: Category::All,
             url: String::new(), search: String::new(), message: None, remove_confirmation: None,
             update_url_dialog: None, show_add: false, show_settings: false, last_bridge_check: Instant::now(),
         };
         for (locale, dark, width, height) in [(Locale::Vi, false, 1100.0, 700.0), (Locale::En, true, 760.0, 520.0)] {
-            app.preferences.locale = locale; app.preferences.dark = dark; apply_theme(&ctx, dark);
+            app.preferences.locale = locale; app.preferences.dark = dark; apply_theme(&ctx, dark, app.preferences.motion);
             for dialog in 0..3 {
                 app.show_add = dialog == 1; app.show_settings = dialog == 2;
                 let output = ctx.run(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height))), ..Default::default() }, |ctx| app.render(ctx));
